@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { projectPath, deriveDir, repoState } from './git.js'
 import { rulesText } from './connectors.js'
+import { workspaceFormat } from './schema.js'
 
 const START = '<!-- opc-workbench:managed:start -->'
 const END = '<!-- opc-workbench:managed:end -->'
@@ -136,6 +137,7 @@ export async function writeAgentsMd(record) {
   const file = join(record.workspace, 'AGENTS.md')
   const prev = read(file)
   const block = await renderManaged(record)
+  workspaceFormat(record.workspace)
   if (realpathSync(record.workspace) !== record.workspace || read(file) !== prev) {
     throw Error('工作说明或目录已变更，请重试')
   }

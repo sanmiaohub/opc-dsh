@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { history } from './memory.js'
+import { formats } from './schema.js'
 import { splitFrontmatter, toFrontmatter } from './frontmatter.js'
 import {
   caseStatus, knowledgePath, loadCases, loadPlaybooks, readKnowledge, rebuildIndex, skillName, storeKnowledge,
@@ -24,7 +25,7 @@ function readFeedback(cwd) {
   try {
     const data = JSON.parse(raw)
     const { generator, version, entries } = data
-    if (generator === 'opc-workbench' && version === 1 && Object.keys(data).length === 3 &&
+    if (generator === 'opc-workbench' && version === formats.feedback && Object.keys(data).length === 3 &&
         entries && typeof entries === 'object' && !Array.isArray(entries) &&
         Object.values(entries).every(v => v && Object.keys(v).length === 3 &&
           Object.keys(empty()).every(k => count(v[k]) === v[k]))) return { raw, entries }
@@ -106,7 +107,7 @@ export function feedback(cwd, { id, action }) {
   if (item.feedback[action] === Number.MAX_SAFE_INTEGER) throw Error('反馈次数已达上限')
   item.feedback[action]++
   entries[id] = item.feedback
-  const next = JSON.stringify({ generator: 'opc-workbench', version: 1, entries }) + '\n'
+  const next = JSON.stringify({ generator: 'opc-workbench', version: formats.feedback, entries }) + '\n'
   if (Buffer.byteLength(next) > 512 * 1024) throw Error('反馈记录超过大小限制')
   const dir = knowledgePath(cwd, '.workbench/evolution')
   if (!stat(dir)) mkdirSync(dir, { mode: 0o700 })

@@ -1,4 +1,6 @@
 import { fileURLToPath } from 'node:url'
+import { pluginInfo } from './src/version.js'
+import { formats, workspaceFormat } from './src/schema.js'
 import { createSkillProvider } from './src/skill-provider.js'
 import { defaultRoot, openConfig } from './src/config.js'
 import { checkBranches, pullRepo, deriveDir, repoState } from './src/git.js'
@@ -47,11 +49,13 @@ export function createWorkbench(ctx, root = defaultRoot) {
   // 两个独立队列：Git/配置变更与知识库写入互不阻塞；纯读取不进任何队列。
   const changes = createQueue()
   const writes = createQueue()
-  function guardedQueue(queue, fn) {
+  function guardedQueue(queue, fn, switching = false) {
     const workspace = config.get()?.workspace
     return queue(() => {
       signal.throwIfAborted()
       if (config.get()?.workspace !== workspace) throw Error('工作空间已切换，请刷新后再试')
+      config.assertWritable()
+      if (workspace && !switching) workspaceFormat(workspace)
       return fn(config.get())
     })
   }
@@ -159,15 +163,19 @@ export function createWorkbench(ctx, root = defaultRoot) {
   async function snapshot(_, record) {
     const workspace = record?.workspace ?? ''
     const validated = workspace ? validateWorkspace(workspace) : { ok: false }
-    const available = !!validated.ok && validated.path === workspace
+    let available = !!validated.ok && validated.path === workspace
+    let workspaceSchema = null, warning = config.warning()
+    if (available) {
+      try { workspaceSchema = workspaceFormat(workspace) }
+      catch (err) { warning = err.message; available = false }
+    }
     const repos = []
     if (available) {
-      for (const repo of record.repos) {
+      for (const repo of record.repos ?? []) {
         repos.push({ ...repo, state: await repoState(repo.dir, workspace) })
       }
     }
     let knowledge
-    let warning = config.warning()
     if (available) {
       try {
         knowledge = await knowledgeRead(workspace, 'stats', [], signal)
@@ -186,6 +194,8 @@ export function createWorkbench(ctx, root = defaultRoot) {
     const availableConnectorInfo = availableConnectors()
     if (availableConnectorInfo.error) warning = warning || availableConnectorInfo.error
     return {
+      plugin: pluginInfo,
+      schema: { supported: formats, config: config.format(), workspace: workspaceSchema },
       configured: available,
       workspace,
       repos,
@@ -229,7 +239,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     },
 
     setWorkspace: (path) =>
-      mutation(async () => {
+      guardedQueue(changes, async () => {
         const check = validateWorkspace(path)
         if (!check.ok) return check
         const created = ensureSkeleton(check.path)
@@ -238,7 +248,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
         const existing = config.get(check.path)
         config.save({ daily: existing?.daily ?? true }, check.path)
         return { ok: true, created, workspace: check.path }
-      }),
+      }, true),
 
     setConnectors: (value) => {
       if (value === null || typeof value !== 'object') throw Error('请选择连接器')
@@ -315,7 +325,10 @@ export function createWorkbench(ctx, root = defaultRoot) {
     }
     const exempt = ['snapshot', 'setWorkspace', 'chooseDirectory'].includes(method)
     if (!exempt && !workspaceReady(record)) throw Error('请先选择可用的工作空间')
-    if (!exempt && !['reviewStatus','cancelReview','models'].includes(method)) ensureSkeleton(record.workspace)
+    if (!exempt && !['reviewStatus','cancelReview','models','getIndex','getAgentsMd'].includes(method)) {
+      config.assertWritable()
+      ensureSkeleton(record.workspace)
+    }
     return operations[method](args, record)
   }
 

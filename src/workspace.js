@@ -7,6 +7,7 @@
  */
 import { existsSync, mkdirSync, statSync, writeFileSync, accessSync, constants, realpathSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
+import { workspaceFormat, registerWorkspace } from './schema.js'
 
 /** 校验工作空间目录：必须存在、是目录、可写。不存在不自动创建。 */
 export function validateWorkspace(path) {
@@ -31,6 +32,7 @@ export function validateWorkspace(path) {
 
 /** 建 .workbench/ 与 .dsh/skills/ 骨架。幂等。 */
 export function ensureSkeleton(workspace) {
+  workspaceFormat(workspace)
   const created = []
   const dirs = [
     join(workspace, '.workbench'),
@@ -66,5 +68,7 @@ export function ensureSkeleton(workspace) {
     )
     created.push(index)
   }
+  const marker = registerWorkspace(workspace)
+  if (marker) created.push(marker)
   return created
 }

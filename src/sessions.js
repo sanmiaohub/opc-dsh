@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync, readFileSync, realpathSync, lstatSync } from 
 import { join } from 'node:path'
 import { rulesText } from './connectors.js'
 import { memoryContext } from './memory.js'
+import { workspaceFormat } from './schema.js'
 
 export const validId = id => typeof id === 'string' && /^[\w-]{1,160}$/u.test(id)
 export function taskFolder(kind, id) {
@@ -68,6 +69,7 @@ export async function launchSession(ctx, root, record, kind, input, bind, signal
   const taskId = existing?.id ?? sessionId
   const folder = taskFolder(kind, taskId)
   const path = join(cwd, folder)
+  workspaceFormat(cwd)
   if (realpathSync(join(path, '..')) !== join(path, '..')) throw Error('任务资料目录已变更')
   if (!existing || !lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { mode: 0o700 })
   if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) throw Error('任务资料目录无效')

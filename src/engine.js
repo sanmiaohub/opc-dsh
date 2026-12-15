@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { formats, workspaceFormat } from './schema.js'
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id)
@@ -13,7 +14,7 @@ const stat = file => lstatSync(file, { throwIfNoEntry: false })
 
 // Only follow real directories; revalidate after every asynchronous model/save boundary.
 function stateFile(cwd) {
-  if (realpathSync(cwd) !== cwd) throw Error('工作空间路径已变化')
+  workspaceFormat(cwd)
   const wb = join(cwd, '.workbench'), dir = join(wb, 'evolution')
   if (!stat(wb)?.isDirectory()) throw Error('工作台目录无效')
   if (!stat(dir)) mkdirSync(dir, { mode: 0o700 })
@@ -24,16 +25,17 @@ function stateFile(cwd) {
 }
 function load(cwd) {
   const file = stateFile(cwd)
-  if (!stat(file)) return { version: 1, day: day(), calls: 0, inputTokens: 0, outputTokens: 0, marks: {} }
+  if (!stat(file)) return { version: formats.engine, day: day(), calls: 0, inputTokens: 0, outputTokens: 0, marks: {} }
   try {
     const state = JSON.parse(readFileSync(file, 'utf8'))
-    if (state.version === 1 && state.marks && typeof state.marks === 'object' && !Array.isArray(state.marks) &&
+    if (state.version === formats.engine && state.marks && typeof state.marks === 'object' && !Array.isArray(state.marks) &&
         typeof state.day === 'string' && count(state.calls) === state.calls) return state
   } catch { /* never reset the budget on a broken state file */ }
-  throw Error('复盘状态损坏，请检查 engine-state.json，未发起模型调用')
+  throw Error('复盘状态损坏或格式不兼容，请检查 engine-state.json，未覆盖')
 }
 function persist(cwd, state) {
   const file = stateFile(cwd), tmp = file + '.' + randomUUID() + '.tmp'
+  if (stat(file)) load(cwd) // A model call may have outlived a format upgrade.
   const raw = JSON.stringify(state)
   if (Buffer.byteLength(raw) > 4194304) throw Error('复盘状态空间不足')
   writeFileSync(tmp, raw, { flag: 'wx', mode: 0o600 })

@@ -3,6 +3,8 @@ import { isAbsolute, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { splitFrontmatter, toFrontmatter } from './frontmatter.js'
 import { rebuildIndex } from './knowledge.js'
+import { pluginVersion } from './version.js'
+import { formats, workspaceFormat } from './schema.js'
 
 const LEDGER = '.workbench/evolution/memory.json'
 const AGENTS = 'AGENTS.md'
@@ -93,7 +95,7 @@ function parse(raw) {
   if (raw === null) return []
   const data = JSON.parse(raw)
   const ids = new Set()
-  if (data.version !== 1 || !Array.isArray(data.reviews)) throw Error('复盘历史格式不兼容，未覆盖')
+  if (data.version !== formats.reviews || !Array.isArray(data.reviews)) throw Error('复盘历史格式不兼容，未覆盖')
   for (const r of data.reviews) {
     if (!idOK(r.id) || !Array.isArray(r.changes) || ids.has(r.id)) conflict(LEDGER)
     ids.add(r.id)
@@ -156,6 +158,7 @@ function equivalentCase(expected, actual) {
 
 // Preflight every affected destination before a whole-review rollback. Restore already-written files on a synchronous failure.
 function commit(cwd, raw, reports, oldBlock, changed) {
+  workspaceFormat(cwd)
   const ops = []
   const block = projectBlock(all(reports))
   if (block !== oldBlock) {
@@ -183,7 +186,7 @@ function commit(cwd, raw, reports, oldBlock, changed) {
   try {
     for (const op of ops) { write(cwd, ...op); written.push(op) }
     if (index) { rebuildIndex(cwd); written.push([INDEX, previousIndex, read(cwd, INDEX)]) }
-    write(cwd, LEDGER, raw, json({ version: 1, reviews: reports }))
+    write(cwd, LEDGER, raw, json({ version: formats.reviews, reviews: reports }))
   } catch (error) {
     for (const [rel, before, after] of written.reverse()) write(cwd, rel, after, before)
     throw error
@@ -194,7 +197,7 @@ export function saveReview(cwd, { summary, usage, changes, auto = false, taskIds
   const raw = read(cwd, LEDGER), reports = parse(raw), existing = all(reports)
   const seen = new Set(existing.map(c => c.key))
   const activeTemplates = new Set(existing.filter(c => c.status === 'applied' || c.status === 'rolledback').map(c => c.appliedText).filter(Boolean))
-  const r = { id: randomUUID(), at: Date.now(), taskIds, sessionCount, deep, summary: line(summary, 2000), usage: usage ?? {}, changes: [], duplicates: 0, rejected: 0 }
+  const r = { id: randomUUID(), pluginVersion, at: Date.now(), taskIds, sessionCount, deep, summary: line(summary, 2000), usage: usage ?? {}, changes: [], duplicates: 0, rejected: 0 }
   if (!Array.isArray(changes) || changes.length > 256) throw Error('复盘建议格式不正确或数量超过限制')
   for (const input of changes) {
     const item = normalize(input)

@@ -350,6 +350,22 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         }), muted(t('该开关立即保存。未配置模型时仅在本地整理，配置后还会自动深度复盘。', 'Saved immediately. Runs locally without a model; also runs a deep review when a model is configured.'))))
     }
 
+    function About({ snap, t }) {
+      const { plugin, schema } = snap
+      if (!plugin || !schema) return section(title(t('关于插件','About')), muted(t('请重启 DSH 加载版本信息。','Restart DSH to load version information.')))
+      const format = n => n === null ? '—' : n === 0 ? t('旧版（兼容）','Legacy (compatible)') : `v${n}`
+      return section(split(title(t('关于插件','About')), pill(`v${plugin.version}`)),
+        muted(`${plugin.name} · ${t('兼容 DSH','Requires DSH')} ${plugin.dshRange}`),
+        row(muted(`${t('配置格式','Config format')} ${format(schema.config)}`),
+          muted(`${t('工作空间格式','Workspace format')} ${format(schema.workspace)}`),
+          muted(`${t('支持的复盘记录格式','Supported review format')} v${schema.supported.reviews}`)),
+        (schema.config === 0 || schema.workspace === 0) && muted(t('旧数据可继续读取。首次保存旧配置前会保留备份；首次初始化工作空间时只补充格式标记，不重写原有案例。','Legacy data remains readable. Old settings are backed up before saving. Workspace registration preserves existing cases.')),
+        h('details', null, h('summary', { style: { cursor: 'pointer' } }, t('更新日志','Release notes')),
+          ...plugin.releases.map(r => h('article', { key: r.version },
+            split(strong(`v${r.version}`), r.date && muted(r.date)),
+            h('ul', null, ...r.items.map((item, i) => h('li', { key: i }, item)))))))
+    }
+
     function ReviewCard({ review, ui, tasks, show, toggle, running }) {
       const { btn, t, run, blocked } = ui
       const { id: reviewId, changes, taskIds = [], usage = {} } = review
@@ -361,10 +377,11 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const taskName = id => tasks.find(task => task.id === id)?.title || id
       return h('article', null,
         split(row(pill(review.deep ? t('深度','Deep') : t('增量','Incremental')), muted(date(review.at))),
-          toggle && btn(show ? t('收起','Hide') : t(`查看建议 · ${changes.length}`, `Suggestions · ${changes.length}`), toggle, false, 'light')),
+          toggle && btn(show ? t('收起','Hide') : t(`查看详情 · ${changes.length} 条建议`, `Details · ${changes.length} suggestions`), toggle, false, 'light')),
         h('p', null, review.summary),
         muted(`${taskIds.length} ${t('个任务','tasks')} · ${review.sessionCount || 0} ${t('个会话','sessions')} · ${t('输入','Input')} ${usage.inputTokens ?? '—'} / ${t('输出','Output')} ${usage.outputTokens ?? '—'} Token`),
         show && h('div', { className: 'stack' },
+          muted(`${t('复盘编号','Review ID')} ${reviewId} · ${t('生成版本','Created with')} ${review.pluginVersion ? `v${review.pluginVersion}` : t('未记录','Not recorded')}`),
           taskIds.length > 0 && muted(taskIds.map(taskName).join(' · ')),
           !changes.length && muted(t('本次没有新建议。','No new suggestions.')),
           ...changes.map(c => h('div', { key: c.id, className: 'inset' },
@@ -508,7 +525,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const wrap = (...nodes) => h('div', { className: 'opc-dsh', ref: viewport }, h('style', null, styles),
           h('header', null, h('div', { className: 'inner' }, h('div', { className: 'project' },
             h('div', { className: 'mark' }, h(Icon, { size: 22 })),
-            h('div', { className: 'grow' }, h('span', { className: 'identity' }, t('OPC 产研工作台 v0.3.0','OPC workbench v0.3.0')),
+            h('div', { className: 'grow' }, h('span', { className: 'identity' }, t('OPC 产研工作台','OPC workbench'), snap?.plugin?.version && ` v${snap.plugin.version}`),
               h('h1', { className: 'truncate', title: root }, root ? project : t('请选择项目目录','Select a project folder'))), summary,
             snap && btn(t('切换项目','Switch'), () => go('settings')), (snap || notice) && refreshBtn),
             status, snap && navigation)),
@@ -636,7 +653,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
               row(btn(agents === null ? t('查看 AGENTS.md','View AGENTS.md') : t('收起 AGENTS.md','Hide AGENTS.md'), () => agents !== null ? setAgents(null) :
                 run(t('读取工作说明','Read instructions'), 'getAgentsMd', undefined, out => setAgents(out.text || t('暂无内容','Empty file'))), blocked || !snap.agentsMd?.exists),
               btn(t('更新 AGENTS.md', 'Update AGENTS.md'), () => run(t('更新工作说明', 'Update instructions'), 'updateAgentsMd'), blocked || !snap.repos.length))),
-            agents !== null && h('pre', { tabIndex: 0 }, agents)))
+            agents !== null && h('pre', { tabIndex: 0 }, agents)),
+          h(About, { snap, t }))
       }
     }
     return {
