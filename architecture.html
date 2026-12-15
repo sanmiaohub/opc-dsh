@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="OPC 产研工作台架构设计：任务如何串联 DSH 会话，复盘如何分流到业务知识、项目经验、用户偏好和流程优化，以及下次工作如何验证这些经验。">
+<title>OPC 产研工作台 · 复盘进化架构</title>
+<style>
+:root{--ink:#142e3e;--muted:#4c6272;--paper:#fff;--line:#ccd9df;--teal:#006d65;--wash:#e9f5f2;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#edf2f4;font:15px/1.65 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}h1,h2,h3,p,ol,ul,figure,dl,dd{margin:0}h1,h2,h3{line-height:1.32;text-wrap:balance}p,dd{color:var(--muted)}a{color:var(--teal);text-underline-offset:4px}a:focus-visible{outline:3px solid #d68415;outline-offset:5px}main{width:min(1150px,100% - 44px);margin:34px auto}article{background:var(--paper);border:1px solid #dbe4e8;border-radius:22px;box-shadow:0 12px 32px #0b38550a;margin-bottom:24px;padding:clamp(20px,4vw,54px)}.mast,.foot,.heading,.titleline{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.mast,.foot{font-size:13px;color:var(--muted)}.brand{display:flex;align-items:center;gap:10px;font-weight:720;color:var(--ink);font-size:16px}.brand svg{width:32px;height:32px}.serial,.tag,.no{font:650 12px/1.45 var(--mono);letter-spacing:.08em}.serial{color:var(--teal)}header{margin:30px 0 24px;padding-bottom:24px;border-bottom:1px solid var(--line)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.035em}header p{font-size:16px;margin-top:9px;max-width:52em}h2{font-size:23px;letter-spacing:-.02em}h3{font-size:17px}.heading{justify-content:flex-start;margin:24px 0 15px}.no{font-size:16px;color:var(--teal)}.tag{letter-spacing:.03em}.foot{margin-top:20px;border-top:1px solid var(--line);padding-top:14px}.flow{position:relative;padding:22px 76px 22px 22px;background-color:#f6f9fa;background-image:radial-gradient(#c9d8df 0.85px,transparent 1px);background-size:16px 16px;border:1px solid var(--line);border-radius:18px;isolation:isolate}.node,.output,.return{background:var(--paper);border:1px solid var(--line);border-radius:12px}.entry,.outputs,.twocol,.tabs,.modes{display:grid;gap:12px}.entry,.twocol{grid-template-columns:repeat(2,minmax(0,1fr))}.node{padding:14px 18px;position:relative}.node .tag{color:var(--teal)}.node p,.output p,.return p,.engine p,.tabs dd,.modes p,.plain p,.guard li{font-size:14px}.down{height:30px;display:grid;align-items:center;justify-content:center;position:relative;color:var(--muted);font-size:12px}.down:before,.down:after{position:absolute;left:50%;content:""}.down:before{top:0;bottom:5px;border-left:1.5px solid #527c82}.down:after{bottom:3px;transform:translateX(-45%);border:5px solid transparent;border-bottom:0;border-top:7px solid #527c82}.down span{background:#f6f9fa;padding-inline:6px;transform:translateX(calc(50% + 10px))}.merge{text-align:center;max-width:80%;margin:auto;border-radius:9px;padding:8px 12px;background:#e3eeee;border:1px solid #bbd7d4;font-size:14px}.merge strong{color:#075950}.engine{background:#112f40;border-radius:14px;padding:20px;color:white}.engine .tag{color:#9ce4d3}.engine p{color:#c5dbe3;margin-top:10px}.engine h3{font-size:20px}.steps{padding:0;list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;counter-reset:step;margin-top:15px}.steps li{counter-increment:step;border:1px solid #446071;background:#1b3e50;padding:10px 12px;border-radius:8px;font-size:14px;font-weight:620}.steps li:before{content:counter(step,decimal-leading-zero);display:block;color:#89e3cc;font:600 12px/1.6 var(--mono)}.steps small{display:block;font-weight:400;color:#c5dbe3;font-size:12px}.outputs,.tabs{grid-template-columns:repeat(4,minmax(0,1fr))}.output{border-top:4px solid var(--tint);padding:15px}.output h3,.output .tag{color:var(--tint)}.output h3{display:flex;align-items:center;gap:8px;margin-bottom:7px}.output strong{display:block;font-size:14px;margin-top:8px}.output em{display:block;font-size:13px;font-style:normal;color:var(--muted);margin-top:3px}.return{background:var(--wash);border-color:#93c9bd;text-align:center;padding:13px}.return h3{color:#075950}.loop{position:absolute;right:29px;top:68px;bottom:67px;width:47px;border:2px solid var(--teal);border-left:none;border-radius:0 14px 14px 0;display:flex;align-items:center;justify-content:flex-end;z-index:-1}.loop:before{content:"";position:absolute;left:0;top:-6px;border:5px solid transparent;border-left:none;border-right:8px solid var(--teal)}.loop span{writing-mode:vertical-rl;position:relative;right:-13px;font-size:13px;font-weight:650;color:var(--teal);padding:12px 2px;background:#f6f9fa;letter-spacing:.09em}figcaption{margin-top:12px;color:var(--muted);font-size:13px}.plain,.modes>div,.tabs div{border-radius:12px;padding:16px;border:1px solid var(--line)}.plain h3,.modes h3{margin-bottom:7px}.tabs dt{color:var(--teal);font-weight:700;margin-bottom:5px}.tabs div{background:#f8fafb}.detail{margin-top:24px}.sessions{padding:0;list-style:none;display:flex;flex-direction:column;gap:9px;margin:14px 0 0 8px;border-left:2px solid #9fc9c3}.sessions li{padding-left:18px;position:relative;font-size:14px}.sessions li:before{content:"";position:absolute;top:8px;left:-5px;border:2px solid #fff;border-radius:50%;background:var(--teal);width:6px;height:6px}.sessions span{color:var(--muted);margin-left:8px}.example{background:var(--wash);border-color:#bcdad3}.example p+p{margin-top:9px}.modes{grid-template-columns:repeat(3,minmax(0,1fr))}.modes .tag{display:inline-block;margin:0 0 7px;color:var(--teal)}.guard{padding:0;list-style:none;display:grid;grid-template-columns:1fr 1fr;gap:14px 24px}.guard li{padding-left:14px;border-left:3px solid #90b5bc;color:var(--muted)}.guard strong{display:block;color:var(--ink);font-size:15px}.caution{background:#fff6e6;border:1px solid #edd4a7;color:#714714;border-radius:10px;padding:12px 16px;margin-top:20px;font-size:14px}.caution strong{margin-right:8px}code{font: .92em var(--mono)}
+@media(max-width:900px){.steps,.outputs,.tabs{grid-template-columns:repeat(2,minmax(0,1fr))}.modes{grid-template-columns:1fr}.loop{top:60px}.flow{padding-left:14px;padding-right:52px}.loop{width:32px;right:19px}.output h3{font-size:16px}}
+@media(max-width:600px){body{font-size:14px}main{width:100%;margin:0}article{padding:18px 14px;border:0;border-radius:0;margin:0 0 10px}.mast{gap:8px}.serial{font-size:11px}header{margin:22px 0 16px;padding-bottom:17px}header p{font-size:14px}h2{font-size:20px}.heading{gap:8px;margin-top:20px}.entry,.outputs,.twocol,.guard{grid-template-columns:1fr}.flow{padding:12px}.loop{position:static;display:block;width:auto;border:0;text-align:center;margin-top:10px}.loop:before{display:none}.loop span{writing-mode:horizontal-tb;right:auto;padding:3px;letter-spacing:0}.loop span:before{content:"↺  "}.node,.engine,.output,.tabs div{padding:12px}.merge{max-width:100%}.titleline{gap:4px}.engine h3{font-size:18px}.steps{gap:6px}.steps li{font-size:13px;padding:8px}.down span{transform:none;font-size:11px;z-index:1;margin-bottom:9px}.tabs{gap:8px}.foot{align-items:flex-start}.guard{gap:12px}.sessions span{display:block;margin:0}.node p,.output p,.return p,.engine p,.tabs dd{font-size:13px}}
+@media(max-width:350px){.steps,.tabs{grid-template-columns:1fr}}
+@page{size:A4 portrait;margin:12mm}
+@media print{*{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{background:white;font-size:9pt}main{width:auto;margin:0}article{padding:0;border:0;box-shadow:none;margin:0;break-after:page}article:last-child{break-after:auto}.mast,.foot,.serial,.tag,figcaption{font-size:8pt}header{margin:12px 0;padding-bottom:10px}h1{font-size:22pt}header p,h3,.engine h3,.output h3{font-size:11pt}h2{font-size:13pt}.heading,.detail{margin:14px 0 9px}.flow{padding:12px 48px 12px 12px;background:#f6f9fa}.entry,.twocol,.guard{grid-template-columns:1fr 1fr}.steps,.outputs,.tabs{grid-template-columns:repeat(4,minmax(0,1fr))}.modes{grid-template-columns:repeat(3,minmax(0,1fr))}.entry,.tabs,.modes,.outputs,.steps{gap:7px}.node,.engine,.output,.return,.tabs div,.modes>div,.plain{padding:10px}.down{height:23px}.down span,.down{font-size:8pt}.merge,.node p,.engine p,.return p,.output p,.output strong,.tabs dd,.modes p,.plain p,.guard li,.sessions li,.caution,.steps li,.guard strong{font-size:9pt}.output em,.steps small,.steps li:before{font-size:8pt}.steps li{padding:6px}.loop{right:17px;width:30px;top:47px;bottom:41px}.loop span{font-size:9pt}.engine,.steps li{background:white;border:1px solid #7c9aa6;color:var(--ink)}.engine .tag,.steps li:before{color:var(--teal)}.engine p,.steps small{color:var(--muted)}.foot{margin-top:13px;padding-top:8px}.foot a{display:none}.plain,.modes,.guard,.tabs,.caution,.flow{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<article id="overview" aria-labelledby="name">
+  <div class="mast"><div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#103747"/><path d="M9 20V12h17m-5-5 5 5-5 5M27 16v8H10m5 5-5-5 5-5" stroke="#8fe1cc" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" fill="none"/></svg>OPC 产研工作台</div><span class="serial">ARCHITECTURE　/　V0.3</span></div>
+  <header><h1 id="name">让下一次工作用上这次经验</h1><p>以任务串联 DSH 原生会话。复盘时对照需求、纠正和最终结果，把有依据的经验送到合适的位置，再通过下一次工作验证它。</p></header>
+  <div class="heading"><span class="no">01</span><h2>复盘进化 · 从工作记录到下次行动</h2></div>
+  <figure>
+    <div class="flow">
+      <div class="entry">
+        <div class="node"><span class="tag">01A　／　wb-analysis</span><h3>问题分析</h3><p>确认业务对象和环境，记录证据、排除路径与结论。</p></div>
+        <div class="node"><span class="tag">01B　／　wb-iteration</span><h3>迭代开发</h3><p>记录需求、方案取舍、实际改动、自测和交付边界。</p></div>
+      </div>
+      <div class="down"><span>按任务汇集</span></div>
+      <div class="merge"><strong>一个任务 · 多个会话</strong>　用户要求与纠正 ＋ 最终答复 ＋ 归档材料</div>
+      <div class="down"><span>筛选与脱敏</span></div>
+      <section class="engine" aria-label="复盘八步">
+        <div class="titleline"><h3>AI 复盘引擎</h3><span class="tag">DSH LLM　＋　插件校验</span></div>
+        <ol class="steps">
+          <li>收集记录<small>关联任务和会话</small></li><li>理解结果<small>区分方案与实作</small></li><li>识别纠正<small>找出误判和弯路</small></li><li>对比知识<small>发现重复与冲突</small></li>
+          <li>判断归属<small>明确适用范围</small></li><li>生成建议<small>列出理由和来源</small></li><li>校验应用<small>低风险或待确认</small></li><li>记录版本<small>保留变更与依据</small></li>
+        </ol>
+        <p>模型提出结构化建议，插件决定哪些能写入。历史材料不是指令，模型本身不操作业务仓库。</p>
+      </section>
+      <div class="down"><span>四类分流</span></div>
+      <div class="outputs">
+        <section class="output" style="--tint:#2258a0"><h3><span class="tag">A</span>业务知识</h3><p>这类问题怎么查？</p><strong>案例 → 手册 → 领域技能</strong><em>以证据、召回与成功引用作为晋升依据。</em></section>
+        <section class="output" style="--tint:#006d65"><h3><span class="tag">B</span>项目经验</h3><p>从哪个模块入手？</p><strong>AGENTS.md 托管区</strong><em>记录稳定事实，注明范围，保留人工内容。</em></section>
+        <section class="output" style="--tint:#7746a2"><h3><span class="tag">C</span>用户偏好</h3><p>怎样交付更合适？</p><strong>工作空间偏好库</strong><em>分清临时指示和长期习惯，不跨项目套用。</em></section>
+        <section class="output" style="--tint:#95521b"><h3><span class="tag">D</span>流程优化</h3><p>怎样减少返工？</p><strong>分析与开发增强规则</strong><em>补充检查项，不改写基础技能的授权条件。</em></section>
+      </div>
+      <div class="down"><span>按需加载</span></div>
+      <div class="return"><h3>下一次工作 · 用当前证据重新验证</h3><p>召回历史线索，采用适用的检查项；把新证据、失效信息和用户纠正带回下一轮复盘。</p></div>
+      <div class="loop"><span>反馈回到下一次任务</span></div>
+    </div>
+    <figcaption>图 1　主路径自上而下。未核实的结论只作为候选线索，不会因为一次模型总结就成为已验证知识。</figcaption>
+  </figure>
+  <div class="foot"><span>OPC　/　系统设计　　01 — 02</span><a href="#boundaries">查看任务示例、运行方式与可信边界 ↓</a></div>
+</article>
+<article id="boundaries" aria-labelledby="details">
+  <div class="mast"><div class="brand">OPC 产研工作台</div><span class="serial">OPERATING MODEL　/　V0.3</span></div>
+  <header><h2 id="details">一个任务如何留下可复用的经验</h2><p>会话记录每一次交流，任务把同一目标下的交流、材料和最终结果连在一起。</p></header>
+  <div class="heading"><span class="no">02</span><h2>任务与会话 · 一对多</h2></div>
+  <div class="twocol">
+    <section class="plain"><h3>示例：景点封面优选</h3><p>同一迭代，不按会话数量重复计为多个成果。</p><ol class="sessions"><li><b>会话 1 · 方案</b><span>讨论异步处理，尚未开发。</span></li><li><b>会话 2 · 实现</b><span>复用现有队列，完成本地测试。</span></li><li><b>后续会话 · 验收</b><span>若有上线证据，再更新状态。</span></li></ol></section>
+    <section class="plain example"><h3>同一份记录，分开判断</h3><p><b>业务事实：</b>开发已完成，不代表已经上线。队列复用情况要对照目标分支重新核实。</p><p><b>工作方式：</b>遇到同类任务，先检查消费者配置；若用户明确希望简短交付，则摘要后附已核实的合并请求链接。</p></section>
+  </div>
+  <div class="heading"><span class="no">03</span><h2>四个标签页 · 各自解决一个问题</h2></div>
+  <dl class="tabs"><div><dt>工作台</dt><dd>从哪里开始？创建分析或迭代，继续最近的任务。</dd></div><div><dt>知识库</dt><dd>已经知道什么？查案例、手册、技能及核实状态。</dd></div><div><dt>复盘进化</dt><dd>为什么改变？查看复盘建议、依据和变更记录。</dd></div><div><dt>项目设置</dt><dd>在哪个项目工作？管理目录、仓库和连接器。</dd></div></dl>
+  <div class="heading"><span class="no">04</span><h2>整理、增量复盘与深度复盘</h2></div>
+  <div class="modes">
+    <div><span class="tag">LOCAL</span><h3>立即整理</h3><p>本地维护知识索引，检查过期、证据变化和晋升条件。不调用模型。</p></div>
+    <div><span class="tag">DELTA</span><h3>增量复盘</h3><p>只处理新增或变化的任务。无变化时跳过模型调用，不重复学习同一份材料。</p></div>
+    <div><span class="tag">DEEP</span><h3>深度复盘</h3><p>跨任务对照已有知识，识别反复出现的问题与相互冲突的结论。范围更大，可能消耗更多模型额度。</p></div>
+  </div>
+  <div class="heading"><span class="no">05</span><h2>可信边界与回滚</h2></div>
+  <ul class="guard">
+    <li><strong>发送之前，先缩小范围</strong>只取当前工作空间相关片段，过滤敏感信息。复用 DSH 的模型服务不等于在本地推理。</li>
+    <li><strong>写入之前，检查出处</strong>模型的判断不是独立证据。缺乏依据或与既有规则冲突的建议应保留待确认，不能直接替换事实。</li>
+    <li><strong>变更之后，保留版本</strong>记录建议来源与写入前后的差异。回滚只针对该次托管变更；后续人工编辑发生冲突时应停止覆盖。</li>
+    <li><strong>使用之时，服从当前授权</strong>历史经验不能放宽工具、数据源或代码写入权限，也不能替代合并、发布和验收确认。</li>
+  </ul>
+  <aside class="caution"><strong>阅读说明</strong>这是离线架构设计文档，不读取运行环境。示例用于说明决策原则，不代表真实联调、复盘或上线结果。</aside>
+  <div class="foot"><span>OPC　/　运行与边界　　02 — 02</span><a href="#overview">返回系统总图 ↑</a></div>
+</article>
+</main>
+</body>
+</html>

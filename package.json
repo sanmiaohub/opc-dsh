@@ -1,0 +1,40 @@
+{
+  "name": "@opc/dsh-workbench",
+  "version": "0.3.0",
+  "private": true,
+  "scripts": { "test": "node --test test/*.test.js" },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "type": "module",
+  "description": "OPC 产研工作台：在 DSH 原生会话中分析问题、迭代开发，管理项目知识并通过复盘进化改进工作流程。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "architecture.html",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "skills",
+    "src"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}
