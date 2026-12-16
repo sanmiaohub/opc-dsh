@@ -30,6 +30,10 @@ function opcClient(send) {
       (!needle || [item.title, item.body, item.id, item.domain, item.entry, item.rootCause, ...(item.repos || []),
         ...(item.evidence || [])].join('\n').toLowerCase().includes(needle)))
   }
+  function draftEntries(entries, edits) {
+    const current = new Map(entries.map(item => [item.id, item]))
+    return Array.from(edits, ([id, edit]) => current.get(id) ?? { id, title: edit.title, missing: true })
+  }
   function settingsArgs({ provider, model, limit, incremental }) {
     limit = Number(limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) return null
@@ -46,18 +50,25 @@ function opcClient(send) {
     const ctrl = new AbortController()
     const { signal } = ctrl
     let timer
+    let failures = 0
     async function read() {
       try {
         const job = await call('reviewStatus', undefined, workspace, signal)
         if (signal.aborted) return
+        failures = 0
         update(job)
         if (job.running) timer = clock.setTimeout(read, 1800)
-      } catch (error) { if (!signal.aborted) fail(error) }
+      } catch (error) {
+        if (signal.aborted) return
+        const delay = [2000, 4000, 8000][failures++]
+        if (delay) timer = clock.setTimeout(read, delay)
+        fail(error, delay)
+      }
     }
     timer = clock.setTimeout(read, 1200)
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
-  return { call, repoArgs, latest, related, candidates, filterLibrary, settingsArgs, reviewArgs, watchReview }
+  return { call, repoArgs, latest, related, candidates, filterLibrary, draftEntries, settingsArgs, reviewArgs, watchReview }
 }
 
 if (typeof window !== 'undefined') window.__ModuleLoader__.load({
@@ -65,7 +76,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
-    const { call, repoArgs, latest, related, candidates, filterLibrary, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
+    const { call, repoArgs, latest, related, candidates, filterLibrary, draftEntries, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
 .opc-dsh * {box-sizing:border-box;min-width:0}
@@ -79,7 +90,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .ico {width:17px;height:17px;flex:none;display:block}
 .opc-dsh small,.opc-dsh .muted {color:var(--sub);font-size:13px}
 .opc-dsh time {color:var(--sub);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.opc-dsh .row,.opc-dsh .line,.opc-dsh .split {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.opc-dsh .row,.opc-dsh .line,.opc-dsh .split,.opc-dsh .end {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .opc-dsh .split {justify-content:space-between}
 .opc-dsh .end {justify-content:flex-end}
 .opc-dsh .space {flex:1 1 220px}
@@ -98,17 +109,20 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .preview {font-size:12px;font-weight:400;color:var(--sub);display:flex;align-items:center;gap:10px}
 .opc-dsh .preview:before {content:"";width:1px;height:13px;background:var(--line2)}
 .opc-dsh .hero-foot {display:flex;width:100%;align-items:center;justify-content:space-between;gap:16px}
-.opc-dsh .metrics {display:flex;align-items:center;flex-wrap:wrap}
+.opc-dsh .metrics {--divider-gap:19px;display:flex;align-items:center;flex-wrap:wrap;column-gap:calc(2 * var(--divider-gap) + 1px);clip-path:inset(-5px)}
 .opc-dsh .metric {display:flex;align-items:center;gap:7px;border:0;background:transparent;color:var(--sub);font-weight:450;padding:2px 0;font-size:14px;line-height:22px}
 .opc-dsh .metric strong {font-size:16px;font-weight:650;color:var(--fg)}
-.opc-dsh .metric .ico {color:var(--sub)}
-.opc-dsh .metric+.metric:before {content:"";width:1px;height:16px;background:var(--line);margin:0 12px 0 19px}
-.opc-dsh .metric.pending,.opc-dsh .metric.pending .ico {color:var(--brand)}
+.opc-dsh .metric+.metric {position:relative}
+.opc-dsh .metric+.metric:before {content:"";position:absolute;inset-inline-end:calc(100% + var(--divider-gap));top:calc(50% - 8px);width:1px;height:16px;background:var(--line2);pointer-events:none}
+.opc-dsh button.metric:not(:disabled):hover {background:transparent;color:var(--brand)}
+.opc-dsh .metric.pending {color:var(--brand)}
+.opc-dsh button.metric.bad,.opc-dsh button.metric.bad:hover {color:var(--error)}
 .opc-dsh .hero-actions {display:flex;align-items:center;gap:8px;justify-content:flex-end}
 .opc-dsh .hero .main {height:36px;padding:0 15px}
 .opc-dsh .hero .icon-button {width:36px;height:36px}
-.opc-dsh .notice-row {display:grid;gap:8px;margin-top:12px}
-.opc-dsh .notice {display:flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--soft);font-size:13px;color:var(--fg)}
+.opc-dsh .notice-row {position:sticky;top:12px;height:0;z-index:2;pointer-events:none}
+.opc-dsh .notice {display:flex;align-items:center;gap:12px;width:fit-content;max-width:min(640px,100%);margin:auto;max-height:40vh;overflow:auto;pointer-events:auto;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);box-shadow:0 4px 16px color-mix(in srgb,var(--fg) 12%,transparent);font-size:13px;color:var(--fg)}
+.opc-dsh .notice button {flex:none}
 .opc-dsh .notice.bad {color:var(--error);border-color:color-mix(in srgb,var(--error) 35%,var(--line));background:color-mix(in srgb,var(--error) 8%,var(--bg))}
 .opc-dsh .notice progress {flex:1 1 80px}
 .opc-dsh .tabs {display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:4px 34px;border-bottom:1px solid var(--line);margin:9px 0 22px}
@@ -173,7 +187,9 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .empty {grid-column:1/-1;padding:26px;text-align:center;color:var(--sub);border-style:dashed}
 .opc-dsh .blocked-banner {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;padding:14px 18px}
 .opc-dsh .panel {display:flex;flex-direction:column;gap:15px;min-width:0}
-.opc-dsh .panel>p {color:var(--sub);font-size:13px;line-height:1.7}
+.opc-dsh .panel>p {font-size:13px;line-height:1.7}
+.opc-dsh .panel>p:not(.bad) {color:var(--sub)}
+.opc-dsh main>.panel+.panel {margin-top:16px}
 .opc-dsh .settings {display:grid;grid-template-columns:205px minmax(0,1fr);gap:20px;align-items:start}
 .opc-dsh .side {display:grid;gap:4px;padding:10px;position:sticky;top:16px}
 .opc-dsh .setting-link {justify-content:flex-start;border:0;background:transparent;border-radius:8px;padding:11px 12px;gap:10px;color:var(--sub);font-size:14px}
@@ -221,13 +237,13 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .about {margin-top:16px}
 .opc-dsh input:not([type=checkbox]),.opc-dsh textarea,.opc-dsh select,.opc-dsh button {border:1px solid var(--line2);border-radius:9px;background:var(--bg);color:var(--fg);font:inherit;padding:7px 12px;line-height:20px}
 .opc-dsh button {display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;font-size:13px;font-weight:550;max-width:100%;white-space:normal;transition:background .16s,color .16s,border-color .16s,box-shadow .16s}
-.opc-dsh :where(button):not(:disabled):hover {background:var(--soft);color:var(--fg)}
+.opc-dsh button:where(:not(:disabled):hover) {background:var(--soft);color:var(--fg)}
 .opc-dsh button.main,.opc-dsh button.primary {background:var(--brand);color:var(--bg);border-color:var(--brand);box-shadow:0 2px 4px color-mix(in srgb,var(--brand) 22%,transparent)}
-.opc-dsh :where(button.main,button.primary):not(:disabled):hover {background:color-mix(in srgb,var(--brand) 88%,var(--fg));color:var(--bg);border-color:var(--brand)}
+.opc-dsh button:is(.main,.primary):not(:disabled):hover {background:color-mix(in srgb,var(--brand) 88%,var(--fg));color:var(--bg);border-color:var(--brand)}
 .opc-dsh button.secondary {color:var(--brand);border-color:color-mix(in srgb,var(--brand) 24%,var(--line));background:var(--tint)}
-.opc-dsh :where(button.secondary):not(:disabled):hover {background:color-mix(in srgb,var(--brand) 13%,var(--bg));color:var(--brand)}
+.opc-dsh button.secondary:not(:disabled):hover {background:color-mix(in srgb,var(--brand) 13%,var(--bg));color:var(--brand)}
 .opc-dsh button.light {color:var(--sub);background:transparent;border-color:transparent;padding:5px 7px}
-.opc-dsh :where(button.light):not(:disabled):hover {color:var(--brand);background:var(--tint)}
+.opc-dsh button.light:not(:disabled):hover {color:var(--brand);background:var(--tint)}
 .opc-dsh button.icon-button {padding:0;width:36px;height:36px;flex:none}
 .opc-dsh button:disabled {cursor:not-allowed;opacity:.48}
 .opc-dsh :focus-visible {outline:2px solid var(--brand);outline-offset:2px}
@@ -246,7 +262,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   .opc-dsh .side {position:static;display:flex;flex-wrap:wrap;gap:4px;padding:8px}
   .opc-dsh .setting-link {padding:7px 10px;font-size:13px}
   .opc-dsh .record {padding:18px 20px}
-  .opc-dsh .metric+.metric:before {margin:0 8px 0 14px}
+  .opc-dsh .metrics {--divider-gap:14px}
   .opc-dsh .repo-fields {grid-template-columns:1fr 1fr auto}
   .opc-dsh .repo-fields>label:first-child {grid-column:1/-1}
   .opc-dsh .connector-fields {grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -287,11 +303,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   .opc-dsh .version {display:none}
   .opc-dsh .preview {font-size:11px}
   .opc-dsh h1 {font-size:26px}
-  .opc-dsh .metrics {width:100%;gap:0}
+  .opc-dsh .metrics {width:100%;--divider-gap:10px}
   .opc-dsh .metric {font-size:12px;gap:4px}
   .opc-dsh .metric .ico {width:15px;height:15px}
   .opc-dsh .metric strong {font-size:14px}
-  .opc-dsh .metric+.metric:before {margin:0 6px 0 10px}
   .opc-dsh .hero .main {height:32px;font-size:13px}
   .opc-dsh .hero .icon-button {width:32px;height:32px}
   .opc-dsh .tabs .ico {display:none}
@@ -313,7 +328,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   .opc-dsh .inner,.opc-dsh main {padding-inline:12px}
   .opc-dsh .art {height:min(94px,27cqw);right:-52px}
   .opc-dsh .hero {padding:14px}
-  .opc-dsh .metric+.metric:before {margin:0 3px 0 7px}
+  .opc-dsh .metrics {--divider-gap:7px}
   .opc-dsh .metric .ico {display:none}
   .opc-dsh .tabs {gap:4px 14px}
   .opc-dsh button[role=tab] {font-size:13px;height:48px}
@@ -471,9 +486,22 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 
     function LibraryCard({ item, ui, invalidate }) {
       const { btn, t, blocked, busy, run } = ui
-      const [show, setShow] = useState(false)
-      const [edit, setEdit] = useState(null)
       const { id, body, editable, feedback } = item
+      const edit = ui.edits.get(id) ?? null
+      const setEdit = value => ui.setEdits(previous => {
+        const next = new Map(previous)
+        if (value === null) next.delete(id)
+        else next.set(id, value)
+        return next
+      })
+      const [show, setShow] = useState(edit !== null)
+      if (item.missing && edit) return h('article', { className: 'card record library-record' },
+        strong(item.title || id),
+        muted(t('当前列表中找不到原条目，无法保存。请先复制草稿。','Original entry unavailable. Copy your draft before discarding it.')),
+        h('textarea', { readOnly: true, rows: 7, value: edit.text, 'aria-label': t('草稿正文','Draft content') }),
+        row(btn(t('丢弃草稿','Discard draft'), () => {
+          if (window.confirm(t('丢弃后无法恢复，继续吗？','Discard this draft permanently?'))) setEdit(null)
+        })))
       const action = (type, label) => btn(label, () => {
         if (type !== 'edit' && !window.confirm(`${label} · ${item.title}？\n${t('相关自动手册与技能将停用。','Derived playbooks and skills will be deactivated.')}`)) return
         run(label, 'knowledgeAction', { id, action: type, ...(type === 'edit' ? { body: edit.text, expectedBody: edit.original } : {}) }, () => {
@@ -493,9 +521,9 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           edit !== null && muted(body !== edit.original ? t('原文已变化，请复制修改后取消编辑并重新核对。','The original changed. Copy your draft, cancel editing, and check again.') :
             t('修改后需重新核实，相关自动手册与技能将停用。','Editing requires re-verification and disables derived playbooks and skills.')),
           evidence(t, item.evidence),
-          editable && (edit !== null ? row(action('edit', t('保存修改','Save changes')), btn(t('取消','Cancel'), () => setEdit(null))) :
-            row(btn(t('编辑','Edit'), () => setEdit({ text: body, original: body }), blocked), item.status !== 'stale' && action('stale', t('标记失效','Mark stale')),
-              item.status !== 'archived' && action('archive', t('归档','Archive')))),
+          edit !== null ? row(editable && action('edit', t('保存修改','Save changes')), btn(t('取消','Cancel'), () => setEdit(null))) : editable &&
+            row(btn(t('编辑','Edit'), () => setEdit({ title: item.title, text: body, original: body }), blocked), item.status !== 'stale' && action('stale', t('标记失效','Mark stale')),
+              item.status !== 'archived' && action('archive', t('归档','Archive'))),
           row(muted(t('使用反馈','Feedback')), ...[['used', t('已使用','Used')], ['valid', t('有效','Helpful')], ['wrong', t('有误','Incorrect')]].map(([action, label]) =>
             btn(`${label} ${feedback?.[action] || 0}`, () => run(label, 'feedback', { id, action }), blocked))),
           muted(t('每次点击累计一次，供后续深度复盘参考，不改变核实状态。','Each click counts once for future deep reviews. It does not change verification status.'))))
@@ -504,12 +532,15 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     function Library({ ui, snap }) {
       const { t, btn, run, blocked, field } = ui
       const [filters, setFilters] = useState({ query: '', type: '', status: '' })
+      const [draftsOnly, setDraftsOnly] = useState(false)
       const [count, setCount] = useState(12)
       const [index, setIndex] = useState(null)
       const entries = snap.library || []
       useEffect(() => { setIndex(null) }, [snap.library])
-      const results = filterLibrary(entries, filters)
-      const change = key => value => { setFilters({ ...filters, [key]: value }); setCount(12) }
+      useEffect(() => { if (!ui.edits.size) setDraftsOnly(false) }, [ui.edits.size])
+      const viewingDrafts = draftsOnly && ui.edits.size > 0
+      const results = viewingDrafts ? draftEntries(entries, ui.edits) : filterLibrary(entries, filters)
+      const change = key => value => { setDraftsOnly(false); setFilters({ ...filters, [key]: value }); setCount(12) }
       const dropdown = (key, label, all) => select(label, filters[key], [['', all],
         ...Array.from(new Set([...entries.map(item => item[key]), filters[key]].filter(Boolean)), val => [val, labels(t, val)])], change(key))
       return h(React.Fragment, null,
@@ -524,7 +555,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           muted(t('立即整理只维护本地知识与索引，不调用模型。','Local consolidation updates knowledge and the index without model calls.')),
           snap.lastEvolution && muted(date(snap.lastEvolution.at) + ' · ' + snap.lastEvolution.message),
           index !== null && h('pre', { tabIndex: 0 }, index)),
-        h('section', { className: 'card panel' }, h('div', { className: 'filters' }, field(t('搜索','Search'), filters.query, change('query'), t('标题、正文、证据或编号','Title, content, evidence or ID')),
+        h('section', { className: 'card panel' },
+          ui.edits.size > 0 && split(muted(t('编辑内容仅在当前工作台内暂存，关闭前请保存。','Edits are temporary. Save before closing the workbench.')),
+            btn(viewingDrafts ? t('返回列表','Back to list') : t(`查看草稿 (${ui.edits.size})`, `Drafts (${ui.edits.size})`), () => setDraftsOnly(!viewingDrafts))),
+          !viewingDrafts && h('div', { className: 'filters' }, field(t('搜索','Search'), filters.query, change('query'), t('标题、正文、证据或编号','Title, content, evidence or ID')),
           dropdown('type', t('类型','Type'), t('所有类型','All types')), dropdown('status', t('状态','Status'), t('所有状态','All states'))),
           muted(results.length ? t(`共 ${results.length} 条`, `${results.length} entries`) : entries.length ? t('没有匹配内容，请更换筛选条件。','No matches. Try another filter.') : t('暂无项目知识。完成任务后，可在「复盘进化」提取经验。','No knowledge yet. Open Reviews after completing a task.')),
           ...results.slice(0, count).map(item => h(LibraryCard, { key: item.id, item, ui, invalidate: () => setIndex(null) })),
@@ -612,9 +646,12 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     function ReviewCard({ review, ui, tasks, show, toggle, running }) {
       const { btn, t, run, blocked } = ui
       const { id: reviewId, changes, taskIds = [], usage = {} } = review
-      const action = (label, action, id) => btn(label, () => {
-        if (action === 'ignore' && !window.confirm(t('忽略后无法撤销，相同建议后续将去重。继续吗？','Ignoring is permanent. Identical suggestions will be skipped. Continue?'))) return
-        if (action === 'rollback' && !window.confirm(`${label}？${t('仅撤销已应用的托管变更，不撤销代码或模型费用。','Only managed changes will be reverted, not code or model charges.')}`)) return
+      const action = (label, action, change) => btn(label, () => {
+        const id = change?.id
+        const target = change ? change.title || id : t(`共 ${appliedCount} 条已应用建议`, `${appliedCount} applied suggestions`)
+        const subject = `${label} · ${target}\n${t('复盘编号','Review ID')}: ${reviewId}\n`
+        if (action === 'ignore' && !window.confirm(subject + t('忽略后无法撤销，相同建议后续将去重。继续吗？','Ignoring is permanent. Identical suggestions will be skipped. Continue?'))) return
+        if (action === 'rollback' && !window.confirm(subject + t('仅撤销已应用的托管变更，不撤销代码或模型费用。继续吗？','Only managed changes will be reverted, not code or model charges. Continue?'))) return
         run(label, 'reviewAction', { reviewId, action, ...(id ? { id } : {}) })
       }, blocked || running, action === 'apply')
       const taskName = id => tasks.find(task => task.id === id)?.title || id
@@ -640,8 +677,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             c.status === 'applied' && c.type !== 'knowledge' && !c.approved && !c.sourceVerified && muted(t('旧版自动规则缺少来源核验，已暂停注入新会话，可回滚。','Legacy automatic rule without verified sources. Not used in new sessions; rollback remains available.')),
             c.taskId && muted(`${t('来源任务','Source task')}: ${taskName(c.taskId)}`), evidence(t, c.evidence),
             c.type === 'project' && c.status === 'pending' && muted(t('应用后将写入项目 AGENTS.md 的托管区。','Applies to the managed section of AGENTS.md.')),
-            c.status === 'pending' && row(action(t('应用','Apply'), 'apply', c.id), action(t('忽略','Ignore'), 'ignore', c.id)),
-            c.status === 'applied' && row(action(t('回滚此项','Roll back item'), 'rollback', c.id)))),
+            c.status === 'pending' && row(action(t('应用','Apply'), 'apply', c), action(t('忽略','Ignore'), 'ignore', c)),
+            c.status === 'applied' && row(action(t('回滚此项','Roll back item'), 'rollback', c)))),
           changes.some(c => c.status === 'applied') && row(action(t('回滚整次复盘','Roll back entire review'), 'rollback'))))
     }
 
@@ -666,7 +703,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const [pinned, setPinned] = useState('')
         const [pendingOnly, setPendingOnly] = useState(false)
         const [draft, setDraft] = useState(null)
+        const [edits, setEdits] = useState(() => new Map())
         const [cancelling, setCancelling] = useState(false)
+        const [pollError, setPollError] = useState(null)
+        const [pollTick, setPollTick] = useState(0)
         const [count, setCount] = useState(6)
         const [session, setSession] = useState('')
         const settingRefs = useRef({})
@@ -689,10 +729,16 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const tabs = [['home', t('工作台','Workbench')], ['library', t('知识库','Knowledge')], ['reviews', t('复盘进化','Reviews')], ['settings', t('项目设置','Project settings')]]
         const go = key => {
           setTab(key); setNotice(null)
+          if (key === 'settings') setActiveSetting('workspace')
           if (viewport.current) viewport.current.scrollTop = 0
         }
         const viewReview = id => { setReviewId(id); setPinned(id); setPendingOnly(false); go('reviews') }
         const notify = (text, error = false) => setNotice({ text, error })
+        useEffect(() => {
+          if (!notice || notice.error || busy) return
+          const timer = window.setTimeout(() => setNotice(null), 4500)
+          return () => window.clearTimeout(timer)
+        }, [notice, busy])
         const btn = (text, onClick, disabled = false, primary = false) => h('button', {
           type: 'button', disabled: !!busy || disabled, onClick, className: primary === true ? 'main' : primary || '',
         }, text)
@@ -700,17 +746,19 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           h('input', { value, placeholder, spellCheck: false, autoComplete: 'off', disabled: !!busy || disabled, onChange: e => update(e.target.value) }))
         const toggle = (label, checked, change, title, disabled = blocked) => h('label', { key: title || label, className: 'chip', title },
           h('input', { type: 'checkbox', checked: !!checked, disabled: !!busy || disabled, onChange: e => change(e.target.checked) }), label)
-        const ui = { t, btn, field, toggle, blocked, busy, notify, run, root }
+        const ui = { t, btn, field, toggle, blocked, busy, notify, run, root, edits, setEdits }
         async function refresh(signal, reset = false) {
           const next = await call('snapshot', undefined, root, signal)
           if (!alive.current || signal?.aborted) return
           if (reset || next.workspace !== root) {
+            setEdits(new Map()); pendingSetting.current = ''
             setPath(next.workspace || '')
             setUrl(''); setInput(''); setSession(''); setTest('test'); setProd('prod')
             setReviewId(''); setPinned(''); setPendingOnly(false); setDraft(null); setCount(6); setTab('home')
             if (viewport.current) viewport.current.scrollTop = 0
           }
           setAgents(null)
+          if (next.evolution?.job?.running) setPollTick(tick => tick + 1)
           setSnap(next)
         }
         useEffect(() => {
@@ -730,6 +778,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           if (target) {
             const node = settingRefs.current[target]
             if (node) {
+              node.focus({ preventScroll: true })
               frame.scrollTo({ top: Math.max(0, node.getBoundingClientRect().top - frame.getBoundingClientRect().top + frame.scrollTop - 20), behavior: 'smooth' })
               pendingSetting.current = ''
             }
@@ -745,12 +794,14 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           return () => ctrl.abort()
         }, [tab, root, settingTick, !!snap])
         useEffect(() => {
+          setPollError(null)
           if (!job.running) return
           return watchReview(root, next => {
+            setPollError(null)
             setSnap(prev => prev.workspace !== root ? prev : { ...prev, evolution: { ...prev.evolution, job: next } })
             if (!next.running && !lock.current) run(t('读取复盘结果','Loading review results'), 'snapshot')
-          }, error => notify(`${error.message} · ${t('请刷新复盘状态','Refresh to check review status')}`, true), window)
-        }, [root, job.running, lang])
+          }, (error, delay) => setPollError({ message: error.message, delay }), window)
+        }, [root, job.running, lang, pollTick])
         // Cancellation must stay available even if a repository operation is pending.
         async function cancelReview() {
           setCancelling(true)
@@ -787,7 +838,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const project = root.split(/[\\/]/).filter(Boolean).at(-1) || root || t('产研工作台', 'OPC workbench')
         const pending = history.reduce((sum, r) => sum + r.changes.filter(c => c.status === 'pending').length, 0)
         const status = busy || notice ? h('div', { className: 'notice ' + (!busy && notice?.error ? 'bad' : ''), role: !busy && notice?.error ? 'alert' : 'status' },
-          busy ? h('span', null, `${busy}…`) : h('span', { className: 'grow' }, notice.text),
+          h('span', null, busy ? `${busy}…` : notice.text),
           snap && !busy && btn(t('关闭', 'Dismiss'), () => setNotice(null), false, 'light'),
           busy && h('progress', { 'aria-label': busy })) : null
         const summary = snap && h('div', { className: 'metrics', 'aria-label': t('项目概览', 'Project overview') },
@@ -795,15 +846,14 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             icon('repo', 17), t('代码仓库', 'Repositories'), h('strong', null, snap.repos.length)),
           h('button', { type: 'button', className: 'metric', onClick: () => { go('settings'); scrollToSection('connectors') }, title: t('查看连接器规则', 'View connector guidance') },
             icon('plug', 17), t('连接器', 'Connectors'), h('strong', null, new Set(Object.values(snap.connectors || {}).filter(Boolean)).size)),
-          h('button', { type: 'button', className: `metric ${job.error ? 'bad' : pending ? 'pending' : ''}`, onClick: () => viewReview(''), title: job.error || job.stage,
-            role: job.running || job.error ? 'status' : undefined },
-            icon('clock', 17), job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条历史待确认`, `${pending} legacy pending`) :
+          h('button', { type: 'button', className: `metric ${job.error || pollError ? 'bad' : pending ? 'pending' : ''}`, onClick: () => viewReview(''), title: pollError?.message || job.error || job.stage || t('查看复盘进化', 'View reviews') },
+            icon('clock', 17), pollError ? t('复盘状态未知', 'Status unknown') : job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条历史待确认`, `${pending} legacy pending`) :
               !settings.model ? t('模型复盘未启用', 'Model off') : t('复盘空闲', 'Review idle')))
         const tabIcon = { home: 'home', library: 'library', reviews: 'reviews', settings: 'settings' }
         const settingsNav = (active, goSection) => h('nav', { className: 'side card', 'aria-label': t('项目设置目录', 'Project settings sections') },
           ...[['workspace', 'folder', t('工作空间', 'Workspace')], ['repos', 'repo', t('代码仓库', 'Repositories')],
             ['connectors', 'plug', t('连接器使用规则', 'Connector guidance')], ['model', 'clock', t('复盘模型和定时', 'Review model & schedule')],
-            ['agents', 'file', 'AGENTS.md']].map(([id, glyph, label]) => h('button', { key: id, type: 'button',
+            ['agents', 'file', 'AGENTS.md']].filter(([id]) => id !== 'model' || snap.configured).map(([id, glyph, label]) => h('button', { key: id, type: 'button',
               className: `setting-link ${active === id ? 'current' : ''}`, 'aria-current': active === id ? 'location' : undefined,
               onClick: () => goSection(id) }, icon(glyph, 17), label)))
         const navigation = h('div', { className: 'tabs', role: 'tablist', 'aria-label': t('项目导航', 'Project navigation') },
@@ -815,6 +865,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
               e.preventDefault(); go(tabs[next][0]); e.currentTarget.parentElement.children[next].focus()
             } }, icon(tabIcon[key], 18), label)))
         const wrap = (...nodes) => h('div', { className: 'opc-dsh', ref: viewport }, h('style', null, styles),
+          h('div', { className: 'inner notice-row' }, snap && status),
           h('header', { className: 'page-header' }, h('div', { className: 'inner' },
             h('div', { className: 'hero' },
               h('img', { className: 'art', src: storefront, alt: '', 'aria-hidden': true }),
@@ -825,7 +876,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                 h('div', { className: 'hero-actions' },
                   (snap || notice) && h('button', { type: 'button', className: 'light icon-button', title: t('刷新', 'Refresh'), 'aria-label': t('刷新', 'Refresh'), disabled: !!busy, onClick: () => run(t('刷新', 'Refresh'), 'snapshot') }, icon('refresh', 17)),
                   snap && h('button', { type: 'button', className: 'secondary', onClick: () => { go('settings'); scrollToSection('workspace') } }, icon('swap', 16), t('切换项目', 'Switch project'))))),
-            status && h('div', { className: 'notice-row' }, status),
+            !snap && status,
             snap && navigation)),
           h('main', { id: 'opc-content', role: 'tabpanel', tabIndex: 0, 'aria-labelledby': snap ? `opc-${tab}` : undefined, key: root },
             snap?.warning && h('p', { className: 'bad', role: 'alert' }, snap.warning),
@@ -850,10 +901,13 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         }
         const start = (method, label, glyph) => h('button', { type: 'button', className: method === 'newAnalysis' ? 'main' : 'secondary', disabled: !!busy || blocked || !input.trim(),
           onClick: () => run(label, method, input.trim(), out => { created(out); setInput('') }) }, icon(glyph, 16), label)
-        const progress = job.running ? h('div', { className: 'inset', role: 'status' }, h('div', { className: 'split' }, h('span', null, job.stage || t('正在复盘', 'Reviewing')), h('progress', { 'aria-label': job.stage || t('正在复盘', 'Reviewing') })),
+        const progress = job.running ? h('div', { className: 'inset', role: 'status' },
+          pollError ? split(h('span', { className: 'bad' }, `${pollError.message} · ${pollError.delay ? t('复盘状态读取失败，正在重试…','Unable to read status. Retrying…') : t('复盘状态未知，请重试','Review status unknown. Please retry.')}`),
+            btn(t('刷新状态','Refresh status'), () => setPollTick(tick => tick + 1))) :
+            split(h('span', null, job.stage || t('正在复盘', 'Reviewing')), h('progress', { 'aria-label': job.stage || t('正在复盘', 'Reviewing') })),
           row(h('button', { type: 'button', disabled: cancelling, onClick: cancelReview }, t('取消复盘', 'Cancel review')))) :
           job.error ? h('p', { className: 'bad', role: 'alert' }, job.error) : job.stage && h('p', { className: 'muted' }, job.stage)
-        const setting = (id, content) => h('div', { ref: node => { settingRefs.current[id] = node } }, content)
+        const setting = (id, content) => h('div', { tabIndex: -1, ref: node => { settingRefs.current[id] = node } }, content)
         const nav = settingsNav(activeSetting, scrollToSection)
         if (tab === 'home') return wrap(
           h('section', { className: 'card composer' },
@@ -867,7 +921,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           h('div', { className: 'activity' },
             h('section', { className: 'section' },
               h('div', { className: 'section-head' }, h('h2', null, icon('history', 20), t('最近任务', 'Recent tasks'), h('span', { className: 'count' }, tasks.length)),
-                tasks.length > count && btn(t('收起任务', 'Show fewer'), () => setCount(6), false, 'light')),
+                count > 6 && tasks.length > 6 && btn(t('收起任务', 'Show fewer'), () => setCount(6), false, 'light')),
               tasks.length ? h('div', { className: 'grid' }, ...tasks.slice(0, count).map(task => h(TaskCard, { key: task.id, task, ctx, ui, tasks, history, open, created, viewReview }))) :
                 h('div', { className: 'card empty' }, t('从上方发起分析或迭代，之后可以在这里继续。', 'Start an analysis or iteration above to continue it here later.')),
               tasks.length > count && h('div', { className: 'end', style: { marginTop: '14px' } }, btn(t('更多任务', 'More tasks'), () => setCount(count + 6)))),
@@ -888,7 +942,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           return wrap(
             h('section', { className: 'card panel' },
               h('div', { className: 'split' }, h('h2', null, icon('reviews', 20), t('复盘进化', 'Reviews')),
-                btn(t('模型设置', 'Model settings'), () => { go('settings'); scrollToSection('model') }, false, 'light')),
+                btn(snap.configured ? t('模型设置', 'Model settings') : t('设置工作空间', 'Set workspace'),
+                  () => { go('settings'); scrollToSection(snap.configured ? 'model' : 'workspace') }, false, 'light')),
               h('p', null, settings.model ? `${settings.provider} / ${settings.model} · ${t('每日调用上限', 'Daily limit')} ${settings.limit} · ${t('确定性建议核对来源后自动应用，可在历史中回滚', 'Evidence-backed suggestions are applied automatically. Roll back from history.')}` :
                 t('请先在项目设置中选择并保存 DSH 复盘模型。', 'Choose and save a DSH model in Project settings first.')),
               draft && h('p', { className: 'muted' }, t('存在未保存的复盘设置，本次使用已保存的配置。', 'Unsaved changes are not used. Reviews use the saved settings.')),
@@ -915,7 +970,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                 catch { notify(t('无法选择目录，请输入本机绝对路径。', 'Enter a local absolute path instead.'), true) }
                 if (typeof picked === 'string' && picked) setPath(picked)
               }),
-              btn(t('应用', 'Apply'), () => run(t('设置工作空间', 'Set workspace'), 'setWorkspace', path.trim()), !path.trim() || !changed || job.running, true),
+              btn(t('应用', 'Apply'), () => {
+                if ([...edits.values()].some(edit => edit.text !== edit.original) && !window.confirm(t('切换项目将丢弃未保存的知识草稿，继续吗？', 'Switch projects and discard unsaved knowledge edits?'))) return
+                run(t('设置工作空间', 'Set workspace'), 'setWorkspace', path.trim())
+              }, !path.trim() || !changed || job.running, true),
               changed && btn(t('取消', 'Cancel'), () => setPath(root))),
             h('p', null, changed ? t('应用后读取新目录的配置，当前项目未提交的输入会清空。', 'Applying loads the new project and clears unsent drafts.') :
               t('应用时创建 .workbench/ 和 .dsh/skills/，保留已有文件。', 'Creates .workbench/ and .dsh/skills/ without replacing existing files.')),

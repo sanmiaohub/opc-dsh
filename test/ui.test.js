@@ -94,8 +94,26 @@ test('正式页面保留卡片布局、数据插画合法属性和设置目录�
   assert.match(source, /card record library-record/)
   assert.match(source, /h\('section', \{ className: 'card panel' \}/)
   assert.match(source, /\.setting-link\.current/)
-  assert.match(source, /:where\(button\):not\(:disabled\):hover/)
+  assert.match(source, /button:where\(:not\(:disabled\):hover\)/)
+  assert.match(source, /\.opc-dsh \.panel>p:not\(\.bad\)/)
+  assert.match(source, /\.opc-dsh \.notice-row \{position:sticky/)
+  assert.match(source, /\.opc-dsh main>\.panel\+\.panel \{margin-top:/)
   assert.doesNotMatch(source, /section\(\{ className:/)
+})
+
+test('收起任务不依赖是否还有下一页，未配置工作空间时不跳转到隐藏的模型区块', () => {
+  assert.match(source, /count > 6 && tasks.length > 6 && btn\(t\('收起任务'/)
+  assert.match(source, /tasks.length > count && .*更多任务/)
+  assert.match(source, /id !== 'model' \|\| snap.configured/)
+  assert.match(source, /scrollToSection\(snap.configured \? 'model' : 'workspace'\)/)
+})
+
+test('知识编辑草稿在卡片外保存，切换工作空间前保护修改，项目重置时清空', () => {
+  const card = source.slice(source.indexOf('function LibraryCard'), source.indexOf('function Library('))
+  assert.match(card, /ui.edits.get\(id\)/)
+  assert.match(card, /useState\(edit !== null\)/)
+  assert.match(source, /edit.text !== edit.original\) && !window.confirm/)
+  assert.match(source, /if \(reset \|\| next.workspace !== root\) \{\s*setEdits\(new Map\(\)\)/)
 })
 
 test('继续使用最后一个会话；关联候选不混入其他项目、子会话、空会话或已关联会话', () => {
@@ -131,6 +149,17 @@ test('知识筛选叠加类型、状态和文本；检索包含证据、根因�
   assert.match(source, /'feedback', \{ id, action \}/)
 })
 
+test('草稿列表关联最新原文，失联草稿仍可复制但不能当作可编辑条目保存', () => {
+  const { draftEntries } = client()
+  const entries = [{ id: 'A', body: '新原文', editable: true }, { id: 'B' }]
+  const edits = new Map([['C', { title: '旧标题', text: '未保存正文' }], ['A', { original: '旧原文' }]])
+  const results = draftEntries(entries, edits)
+  assert.equal(results.length, 2)
+  assert.deepEqual({ ...results[0] }, { id: 'C', title: '旧标题', missing: true })
+  assert.equal(results[1], entries[0])
+  assert.equal(edits.get('C').text, '未保存正文')
+})
+
 test('复盘校验每日额度，保留服务商和模型配对；停用时同步关闭自动选项', () => {
   const { settingsArgs, reviewArgs } = client()
   const settings = { provider: 'a', model: 'same-name', limit: 20, incremental: true, auto: true }
@@ -143,7 +172,7 @@ test('复盘校验每日额度，保留服务商和模型配对；停用时同�
   for (const deep of [true, false]) assert.deepEqual({ ...reviewArgs(snap, 'reviewNow', deep) }, { deep, expectedSettings: settings })
 })
 
-test('后台复盘串行轮询只读状态，完成或失败后停止，不重复启动', async () => {
+test('后台复盘串行轮询只读状态，完成或连续失败达到上限后停止，不重复启动', async () => {
   for (const fails of [false, true]) {
     const queue = [], seen = [], updates = [], errors = []
     const { watchReview } = client(async (_path, options) => {
@@ -157,13 +186,36 @@ test('后台复盘串行轮询只读状态，完成或失败后停止，不重�
     const first = queue.shift()()
     assert.equal(queue.length, 0)
     await first
-    if (!fails) await queue.shift()()
+    for (let i = 0; i < (fails ? 3 : 1); i++) {
+      assert.equal(queue.length, 1)
+      await queue.shift()()
+    }
     assert.equal(queue.length, 0)
     assert.deepEqual(updates, fails ? [] : [true, false])
-    assert.deepEqual(errors, fails ? ['offline'] : [])
+    assert.deepEqual(errors, fails ? Array(4).fill('offline') : [])
     for (const request of seen) assert.deepEqual(request, { method: 'reviewStatus', workspace: '/saved' })
     stop()
   }
+})
+
+test('复盘状态短暂断线后恢复，成功后重置退避，只重试读取', async () => {
+  const replies = [null, null, true, null, false]
+  const methods = [], delays = [], updates = [], queue = []
+  const { watchReview } = client(async (_path, options) => {
+    methods.push(JSON.parse(options.body).method)
+    const running = replies.shift()
+    if (running === null) throw Error('offline')
+    return Response.json({ ok: true, result: { running } })
+  })
+  const stop = watchReview('/saved', job => updates.push(job.running), () => {}, {
+    setTimeout(fn, ms) { queue.push(fn); delays.push(ms) }, clearTimeout() {},
+  })
+  while (replies.length) await queue.shift()()
+  assert.deepEqual(delays, [1200, 2000, 4000, 1800, 2000])
+  assert.deepEqual(methods, Array(5).fill('reviewStatus'))
+  assert.deepEqual(updates, [true, false])
+  assert.equal(queue.length, 0)
+  stop()
 })
 
 test('切换项目或卸载时中止轮询，不接收旧项目迟到的状态', async () => {
