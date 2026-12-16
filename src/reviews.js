@@ -4,8 +4,8 @@ import { history, saveReview } from './memory.js'
 import { library } from './library.js'
 
 export function settingsFor(record) {
-  const { provider = '', model = '', limit = 20, auto = false, incremental = false } = record?.review ?? {}
-  return { provider, model, limit, auto, incremental }
+  const { provider = '', model = '', limit = 20, incremental = false } = record?.review ?? {}
+  return { provider, model, limit, auto: !!model, incremental }
 }
 
 export function checkSettings(record, args) {
@@ -28,7 +28,7 @@ export async function models(llm) {
 export async function validateSettings(llm, args) {
   const { provider, model, limit, auto, incremental } = settingsFor({ review: args })
   if (!args || typeof provider !== 'string' || typeof model !== 'string' || !!model !== !!provider ||
-      !Number.isInteger(limit) || limit < 1 || limit > 100 || typeof auto !== 'boolean' || typeof incremental !== 'boolean') {
+      !Number.isInteger(limit) || limit < 1 || limit > 100 || (args.auto !== undefined && typeof args.auto !== 'boolean') || typeof incremental !== 'boolean') {
     throw Error('请检查复盘模型、开关与每日调用上限（1–100）')
   }
   if (model && !(await models(llm)).models.some(m => m.provider === provider && m.model === model)) {

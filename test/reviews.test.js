@@ -23,8 +23,8 @@ async function setup(t) {
       const payload = JSON.parse(opts.messages[0].content[0].text)
       calls.push(payload)
       const evidence = [payload.tasks[0].rows[0].ref]
-      const changes = [['knowledge','迭代使用异步队列'], ['project','封面服务复用现有队列'], ['iteration','复核异步任务的消费者配置']]
-        .map(([type, text]) => ({ type, text, title: '封面迭代', taskId: id, evidence }))
+      const changes = [['knowledge',payload.tasks[0].rows[0].text], ['project','封面服务复用现有队列'], ['iteration','复核异步任务的消费者配置'], ['knowledge','无依据的结论']]
+        .map(([type, text]) => ({ type, text, title: '封面迭代', taskId: id, evidence, certain: true }))
       yield { type: 'text-delta', text: JSON.stringify({ summary: '检查完成', changes }) }
       yield { type: 'usage', usage: { inputTokens: 55, outputTokens: 25 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -56,13 +56,13 @@ async function setup(t) {
   return { call, host, calls, cwd, other, wait, llm, id, ctx, record: () => JSON.parse(readFileSync(join(root, 'config.json'))).spaces[cwd] }
 }
 
-test('从任务关联到知识反馈、确认、流程加载及整次回滚', async t => {
+test('新复盘只自动应用有依据的建议，旧版关闭自动应用也不产生待确认，支持整次回滚', async t => {
   const { call, calls, cwd, wait, id } = await setup(t)
   assert.deepEqual((await call('models')).models, [{ provider:'test', model:'review' }])
   await assert.rejects(call('saveReviewSettings', { ...settings, model: 'unknown' }), /模型/)
   await assert.rejects(call('saveReviewSettings', { ...settings, limit: 0 }), /上限/)
   const expectedSettings = (await call('snapshot')).evolution.settings
-  await call('saveReviewSettings', settings)
+  await call('saveReviewSettings', { ...settings, auto: false })
   await assert.rejects(call('reviewNow', { expectedSettings }), /策略/)
   await assert.rejects(call('setDaily', { enabled: true, expectedSettings }), /策略/)
   await assert.rejects(call('saveReviewSettings', { ...settings, expectedDaily: false }), /策略/)
@@ -73,15 +73,16 @@ test('从任务关联到知识反馈、确认、流程加载及整次回滚', as
   const report = evolution.history[0]
   assert.deepEqual(report.taskIds, [id]); assert.equal(report.sessionCount, 2)
   assert.equal(library.find(c => c.type === 'case').domain, '迭代开发')
-  assert.equal(report.usage.inputTokens, 55); assert.equal(report.changes[1].status, 'pending')
+  assert.equal(report.usage.inputTokens, 55); assert.equal(report.rejected, 2)
+  assert.deepEqual(report.changes.map(c => [c.type,c.status]), [['knowledge','applied'],['iteration','applied']])
   const prompt = () => instructions({ kind: 'iteration', folder: tasks[0].folder, workspace: cwd, connectors: {} })
   assert.match(prompt(), /异步任务变更须核对/)
-  await call('reviewAction', { reviewId: report.id, id: report.changes[1].id, action: 'apply' })
-  assert.match((await call('getAgentsMd')).text, /封面服务/)
+  assert.equal((await call('getAgentsMd')).text, '')
   await call('feedback', { id: library.find(c => c.type === 'case').id, action: 'valid' })
   await call('reviewNow'); assert.match((await wait()).stage, /未调用模型/); assert.equal(calls.length, 1)
   await call('reviewNow', { deep: true }); assert.equal((await wait()).error, '')
   assert.equal(calls.length, 2); assert.match(calls[1].library[0].feedback, /"valid":1/)
+  assert.deepEqual((await call('snapshot')).evolution.history[0].changes, [])
   await call('reviewAction', { reviewId: report.id, action: 'rollback' })
   assert.doesNotMatch(prompt(), /异步任务变更须核对/)
   assert.equal((await call('getAgentsMd')).text, ''); assert.equal((await call('snapshot')).library.length, 0)

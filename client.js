@@ -30,10 +30,10 @@ function opcClient(send) {
       (!needle || [item.title, item.body, item.id, item.domain, item.entry, item.rootCause, ...(item.repos || []),
         ...(item.evidence || [])].join('\n').toLowerCase().includes(needle)))
   }
-  function settingsArgs({ provider, model, limit, auto, incremental }) {
+  function settingsArgs({ provider, model, limit, incremental }) {
     limit = Number(limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) return null
-    return { provider, model, limit, auto: !!model && !!auto, incremental: !!model && !!incremental }
+    return { provider, model, limit, auto: !!model, incremental: !!model && !!incremental }
   }
   function reviewArgs(snap, method, value) {
     const expectedSettings = snap.evolution.settings
@@ -578,7 +578,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             settings.model && selected < 0 && h('p', { className: 'muted' }, t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),
         !args && h('p', { className: 'bad' }, t('请输入 1 到 100 的整数。','Enter an integer between 1 and 100.')),
         switchRow(t('自动增量复盘', 'Automatic incremental reviews'), settings.incremental, incremental => change({ incremental }), disabled || !settings.model),
-        switchRow(t('自动应用低风险建议', 'Auto-apply low-risk suggestions'), settings.auto, auto => change({ auto }), disabled || !settings.model),
+        muted(t('AI 只保留证据充分的建议，来源核对通过后自动应用。可在复盘历史中回滚。', 'Only AI recommendations backed by checked sources are applied automatically. Roll back from review history.')),
         h('div', { className: 'end' },
           draft && btn(t('放弃更改', 'Discard'), () => setDraft(null)),
           btn(save, () => {
@@ -619,13 +619,14 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       }, blocked || running, action === 'apply')
       const taskName = id => tasks.find(task => task.id === id)?.title || id
       const pendingCount = changes.filter(c => c.status === 'pending').length
+      const appliedCount = changes.filter(c => c.status === 'applied').length
       const deep = !!review.deep
       return h('article', { className: 'card record review-record' },
         h('div', { className: 'record-top' }, h('span', { className: `chip ${deep ? 'orange' : 'mint'}` },
           icon(deep ? 'layers' : 'reviews', 14), deep ? t('深度复盘', 'Deep review') : t('增量复盘', 'Incremental review')), h('time', null, date(review.at))),
         h('p', null, review.summary),
         h('div', { className: 'review-foot' },
-          h('span', { className: 'muted' }, `${taskIds.length} ${t('个任务', 'tasks')} · ${pendingCount ? t(`${pendingCount} 条建议待确认`, `${pendingCount} pending`) : t('无待确认建议', 'No pending suggestions')}`),
+          h('span', { className: 'muted' }, `${taskIds.length} ${t('个任务', 'tasks')} · ${pendingCount ? t(`${pendingCount} 条历史待确认`, `${pendingCount} legacy pending`) : t(`已应用 ${appliedCount} 条`, `${appliedCount} applied`)}`),
           toggle && h('button', { type: 'button', className: 'link-button', onClick: toggle, 'aria-expanded': !!show },
             show ? t('收起详情', 'Hide details') : t(`查看复盘 · ${changes.length} 条建议`, `View review · ${changes.length} suggestions`), icon(show ? 'right' : 'arrow', 15))),
         show && h('div', { className: 'inset' },
@@ -796,7 +797,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             icon('plug', 17), t('连接器', 'Connectors'), h('strong', null, new Set(Object.values(snap.connectors || {}).filter(Boolean)).size)),
           h('button', { type: 'button', className: `metric ${job.error ? 'bad' : pending ? 'pending' : ''}`, onClick: () => viewReview(''), title: job.error || job.stage,
             role: job.running || job.error ? 'status' : undefined },
-            icon('clock', 17), job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条待确认`, `${pending} pending`) :
+            icon('clock', 17), job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条历史待确认`, `${pending} legacy pending`) :
               !settings.model ? t('模型复盘未启用', 'Model off') : t('复盘空闲', 'Review idle')))
         const tabIcon = { home: 'home', library: 'library', reviews: 'reviews', settings: 'settings' }
         const settingsNav = (active, goSection) => h('nav', { className: 'side card', 'aria-label': t('项目设置目录', 'Project settings sections') },
@@ -878,7 +879,9 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                 h('div', { className: 'card empty' }, t('暂无记录。可在「复盘进化」查看如何开始。', 'No reviews yet. Open Reviews to get started.')))))
         if (tab === 'library') return wrap(h(Library, { snap, ui }))
         if (tab === 'reviews') {
-          const review = (deep, label) => btn(label, () => run(label, 'reviewNow', reviewArgs(snap, 'reviewNow', deep), () => {}), blocked || job.running || !settings.model, !deep)
+          const review = (deep, label) => btn(label, () => run(label, 'reviewNow', reviewArgs(snap, 'reviewNow', deep), () => {
+            setPinned(''); setReviewId(''); setPendingOnly(false)
+          }), blocked || job.running || !settings.model, !deep)
           const selected = history.find(r => r.id === pinned)
           const records = pendingOnly ? history.filter(r => r.changes.some(c => c.status === 'pending')) :
             selected ? [selected, ...history.filter(r => r !== selected)] : history
@@ -886,15 +889,15 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             h('section', { className: 'card panel' },
               h('div', { className: 'split' }, h('h2', null, icon('reviews', 20), t('复盘进化', 'Reviews')),
                 btn(t('模型设置', 'Model settings'), () => { go('settings'); scrollToSection('model') }, false, 'light')),
-              h('p', null, settings.model ? `${settings.provider} / ${settings.model} · ${t('每日调用上限', 'Daily limit')} ${settings.limit} · ${settings.auto ? t('低风险自动应用', 'Auto-apply low-risk changes') : t('人工确认', 'Manual approval')}` :
+              h('p', null, settings.model ? `${settings.provider} / ${settings.model} · ${t('每日调用上限', 'Daily limit')} ${settings.limit} · ${t('确定性建议核对来源后自动应用，可在历史中回滚', 'Evidence-backed suggestions are applied automatically. Roll back from history.')}` :
                 t('请先在项目设置中选择并保存 DSH 复盘模型。', 'Choose and save a DSH model in Project settings first.')),
               draft && h('p', { className: 'muted' }, t('存在未保存的复盘设置，本次使用已保存的配置。', 'Unsaved changes are not used. Reviews use the saved settings.')),
               h('p', null, t('增量复盘只看有变化的任务，深度复盘还会跨任务对照经验。将向模型提供商发送过滤后的会话和归档摘要、知识与反馈，按模型计费。', 'Incremental reviews check changed tasks; deep reviews compare across tasks. Filtered session and archive summaries, knowledge and feedback go to the model provider and may incur charges.')),
-              h('div', { className: 'end' }, review(false, t('增量复盘', 'Incremental review')), review(true, t('深度复盘', 'Deep review'))),
+              h('div', { className: 'row end' }, review(false, t('增量复盘', 'Incremental review')), review(true, t('深度复盘', 'Deep review'))),
               progress),
             h('section', { className: 'section' },
-              h('div', { className: 'section-head' }, h('h2', null, t('复盘历史', 'Review history'), pill(t(`${pending} 条待确认`, `${pending} pending`))),
-                btn(pendingOnly ? t('查看全部', 'View all') : t('只看待确认', 'Show pending'), () => { setPinned(''); setReviewId(''); setPendingOnly(!pendingOnly) }, !pending && !pendingOnly, 'light')),
+              h('div', { className: 'section-head' }, h('h2', null, t('复盘历史', 'Review history'), pending > 0 && pill(t(`${pending} 条历史待确认`, `${pending} legacy pending`))),
+                (pending > 0 || pendingOnly) && btn(pendingOnly ? t('查看全部', 'View all') : t('只看待确认', 'Show pending'), () => { setPinned(''); setReviewId(''); setPendingOnly(!pendingOnly) }, !pending && !pendingOnly, 'light')),
               !history.length && h('div', { className: 'card empty' }, t('暂无记录。完成任务后，可先尝试增量复盘。', 'No history. Try an incremental review after completing a task.')),
               pendingOnly && !pending && h('div', { className: 'card empty' }, t('已处理全部待确认建议。', 'No pending suggestions left.')),
               records.length > 0 && h('div', { className: 'grid' }, ...records.map(r => h('div', { key: r.id, style: { display: 'contents' } }, h(ReviewCard, { ui, review: pendingOnly ? { ...r, changes: r.changes.filter(c => c.status === 'pending') } : r, tasks,

@@ -222,7 +222,7 @@ function commit(cwd, raw, reports, oldBlock, changed) {
   }
 }
 
-export function saveReview(cwd, { summary, usage, changes, auto = false, taskIds = [], sessionCount = 0, deep = false }) {
+export function saveReview(cwd, { summary, usage, changes, auto = false, certainOnly = false, rejected = 0, taskIds = [], sessionCount = 0, deep = false }) {
   const raw = read(cwd, LEDGER), reports = parse(raw), existing = all(reports)
   const seen = new Set(existing.filter(c => c.status !== 'rolledback').map(c => c.key))
   const activeTemplates = new Set(existing.filter(c => c.status === 'applied').map(c => c.appliedText).filter(Boolean))
@@ -241,9 +241,16 @@ export function saveReview(cwd, { summary, usage, changes, auto = false, taskIds
     const refs = retired.get(template(old))
     if (refs) for (const ref of old.evidence) refs.add(ref)
   }
-  const r = { id: randomUUID(), pluginVersion, at: Date.now(), taskIds, sessionCount, deep, summary: line(summary, 2000), usage: usage ?? {}, changes: [], duplicates: 0, rejected: 0 }
+  const r = { id: randomUUID(), pluginVersion, at: Date.now(), taskIds, sessionCount, deep, summary: line(summary, 2000), usage: usage ?? {}, changes: [], duplicates: 0, rejected }
   if (!Array.isArray(changes) || changes.length > 256) throw Error('复盘建议格式不正确或数量超过限制')
-  const candidates = changes.map(normalize)
+  const candidates = changes.map((raw, i) => {
+    const item = normalize(raw)
+    if (!certainOnly || !item) return item
+    if (!auto || item.type === 'project') return null
+    const sources = changes[i].sourceTexts
+    if (item.type === 'knowledge') return sources?.includes(item.text) ? item : null
+    return supported(item, template(item), sources) ? item : null
+  })
   preferences.push(...candidates.filter(c => c?.type === 'preference'))
   for (const [i, item] of candidates.entries()) {
     if (!item) { r.rejected++; continue }
@@ -260,6 +267,7 @@ export function saveReview(cwd, { summary, usage, changes, auto = false, taskIds
       c.status = 'applied'; c.appliedAt = r.at
       if (c.type !== 'knowledge') { c.appliedText = rule; c.sourceVerified = true; activeTemplates.add(rule) }
     }
+    if (certainOnly && c.status !== 'applied') { r.rejected++; continue }
     r.changes.push(c)
   }
   reports.unshift(r)

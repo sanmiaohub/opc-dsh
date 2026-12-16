@@ -14,7 +14,7 @@ function setup() {
     toolStats:{ success:4, raw:'sensitive raw response' } }] }
   const state = () => JSON.parse(readFileSync(join(cwd,'.workbench/evolution/engine-state.json'),'utf8'))
   const output = p => ({ summary:'已核对开发结果', changes:[{type:'preference',title:'交付格式',text:'以后交付请先给结论',taskId:p.tasks[0].taskId,
-    evidence:[p.tasks[0].rows[0].ref], explicit:true }] })
+    evidence:[p.tasks[0].rows[0].ref], certain:true, explicit:true }] })
   const model = (respond = output, reason = 'stop') => ({async *stream(req) {
     requests.push(req)
     const payload = JSON.parse(req.messages[0].content[0].text)
@@ -73,6 +73,17 @@ test('答复不能冒充用户偏好；拒绝含秘密的模型输出',async()=>
   assert.equal(saved[0].changes[0].explicit,false)
 })
 
+test('缺失确定性判断、字符串和不确定项均被过滤，不影响同批有效建议',async()=>{
+  const {options,model,output,saved}=setup()
+  await runReview({...options,llm:model(p=>{
+    const r=output(p)
+    r.changes=[undefined,'true',false,true].map(certain=>({...r.changes[0],certain}))
+    return r
+  })})
+  assert.equal(saved[0].rejected,3)
+  assert.equal(saved[0].changes.length,1)
+})
+
 test('取消和并发：不写入未完成结果，后续可重试',async()=>{
   const {options,saved}=setup(), abort=new AbortController()
   const running=runReview({...options,signal:abort.signal,llm:{async *stream(){abort.abort();yield {type:'text-delta',text:'x'}}}})
@@ -113,6 +124,16 @@ test('不完整材料不能自动生效，助手回答和截取的偏好不是�
   assert.equal(saved[0].auto, false)
   assert.equal(saved[0].changes[0].explicit, false)
   assert.equal(saved[0].changes[0].sourceTexts[1], '')
+})
+
+test('进行中只出摘要，完结后即使内容未变仍能自动应用且只重评一次', async () => {
+  const {options, task, saved} = setup()
+  task.status = '进行中'
+  await runReview(options)
+  task.status = '已完成'
+  await runReview(options)
+  await runReview(options)
+  assert.deepEqual(saved.map(r => r.auto), [false, true])
 })
 
 test('模型只引用旧要求时，不用它覆盖后来的用户纠正', async () => {
