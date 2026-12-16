@@ -97,11 +97,13 @@ export function createWorkbench(ctx, root = defaultRoot) {
     if (record.repos.some((r) => r.dir === dir && r.url !== cleanUrl)) {
       throw Error(`目录 ${dir} 已被其他仓库使用`)
     }
-    const check = await checkBranches(cleanUrl, prod, test, cwd)
+    const check = await checkBranches(cleanUrl, prod, test, cwd, signal)
     if (!check.ok) return check
     signal.throwIfAborted()
 
-    const result = await pullRepo(cleanUrl, prod, dir, cwd)
+    const result = await pullRepo(cleanUrl, prod, dir, cwd, signal)
+    signal.throwIfAborted()
+    workspaceFormat(cwd)
     if (!result.ok) {
       // 把失败原因写回该仓库记录，供页面展示。
       const repos = record.repos.map((r) => (r.url === cleanUrl ? { ...r, lastError: result.message } : r))
@@ -130,8 +132,9 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
     let message = result.message
     try {
-      if (!inspectAgentsMd(cwd).exists) await writeAgentsMd(saved)
+      if (!inspectAgentsMd(cwd).exists) await writeAgentsMd(saved, signal)
     } catch (error) {
+      signal.throwIfAborted()
       message += `；仓库已保存，生成 AGENTS.md 失败：${error.message}`
     }
     return { ...result, dir, message }
@@ -172,7 +175,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     const repos = []
     if (available) {
       for (const repo of record.repos ?? []) {
-        repos.push({ ...repo, state: await repoState(repo.dir, workspace) })
+        repos.push({ ...repo, state: await repoState(repo.dir, workspace, signal) })
       }
     }
     let knowledge
@@ -214,6 +217,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
   async function consolidate(record, day) {
     const report = await knowledgeMutation(record.workspace, 'evolve', [], signal)
+    signal.throwIfAborted()
     if (!report?.ok) return report
     const message =
       `整理 ${report.cases} 个案例，新增 ${report.created} 本手册，` +
@@ -227,7 +231,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
     pull: args => mutation(record => doPull(args, record)),
 
-    consolidateNow: (_, record) => mutation(() => consolidate(record)),
+    consolidateNow: () => mutation(record => consolidate(record)),
 
     // 目录选择不进入任何队列：它等待用户操作，绝不能阻塞其它请求。
     async chooseDirectory() {
@@ -265,8 +269,8 @@ export function createWorkbench(ctx, root = defaultRoot) {
         return { ok: true, message: '已移除关联，本地代码保留' }
       }),
 
-    updateAgentsMd: (_, record) =>
-      mutation(async () => ({ ok: true, outcome: await writeAgentsMd(record) })),
+    updateAgentsMd: () =>
+      mutation(async record => ({ ok: true, outcome: await writeAgentsMd(record, signal) })),
 
     getIndex: (_, record) => knowledgeRead(record.workspace, 'index', [], signal),
     getAgentsMd: (_, record) => getAgentsMd(record.workspace),
@@ -276,32 +280,37 @@ export function createWorkbench(ctx, root = defaultRoot) {
       if (typeof enabled !== 'boolean') throw Error('无效的每日设置')
       return mutation(record => {
         checkSettings(record, args)
-        config.save({ daily: enabled, lastDay: dueDay() })
+        config.save({ daily: enabled, lastDay: dueDay(), deepRetry: null })
         return { ok: true }
       })
     },
 
-    newAnalysis: (input, record) => mutation(() => startTask(ctx, root, record, 'analysis', input, bind, signal)),
+    newAnalysis: input => mutation(record => startTask(ctx, root, record, 'analysis', input, bind, signal)),
 
-    newIteration: (input, record) => mutation(() => startTask(ctx, root, record, 'iteration', input, bind, signal)),
+    newIteration: input => mutation(record => startTask(ctx, root, record, 'iteration', input, bind, signal)),
 
-    continueTask: (args, record) => mutation(() => continueTask(ctx, root, record, args, bind, signal)),
-    linkSession: (args, record) => mutation(() => linkSession(ctx, root, record, args, signal)),
+    continueTask: args => mutation(record => continueTask(ctx, root, record, args, bind, signal)),
+    linkSession: args => mutation(record => linkSession(ctx, root, record, args, signal)),
     models: () => models(ctx.get?.('llm')),
     saveReviewSettings: args => mutation(async record => {
       checkSettings(record, args)
       const review = await validateSettings(ctx.get?.('llm'), args)
       signal.throwIfAborted()
       reviews.cancel(record.workspace)
-      config.save({ review })
+      config.save({ review, deepRetry: null })
       return { ok: true, settings: review, message: '已保存复盘设置' }
     }),
-    reviewNow: (args, record) => {
+    reviewNow: args => mutation(record => {
       checkSettings(record, args)
+      if (args?.deep && record.deepRetry && !reviews.status(record.workspace).running) config.save({ deepRetry: null })
       return reviews.start(record, args?.deep === true)
-    },
+    }),
     reviewStatus: (_, record) => reviews.status(record.workspace),
-    cancelReview: (_, record) => reviews.cancel(record.workspace),
+    cancelReview: (_, record) => {
+      const status = reviews.cancel(record.workspace)
+      if (record.deepRetry) config.save({ deepRetry: null })
+      return status
+    },
     reviewAction: args => guardedQueue(writes, record => reviewAction(record.workspace, args)),
     knowledgeAction: args => guardedQueue(writes, record => knowledgeAction(record.workspace, args)),
     feedback: args => guardedQueue(writes, record => feedback(record.workspace, args)),
@@ -338,8 +347,9 @@ export function createWorkbench(ctx, root = defaultRoot) {
     const cwd = record.workspace, day = dueDay(now), settings = settingsFor(record)
     if (reviews.status(cwd).running) return
     const daily = record.daily && day && day !== record.lastDay && now >= (nextDaily.get(cwd) ?? 0)
+    const retry = record.daily && settings.model && day && record.deepRetry?.day === day && now >= record.deepRetry.at
     const incremental = settings.model && settings.incremental && now >= (nextIncrement.get(cwd) ?? 0)
-    if (!daily && !incremental) return
+    if (!daily && !retry && !incremental) return
     await mutation(async () => {
       if (config.get() !== record || !workspaceReady(record) || reviews.status(cwd).running) return
       ensureSkeleton(cwd)
@@ -347,8 +357,23 @@ export function createWorkbench(ctx, root = defaultRoot) {
         nextDaily.set(cwd, now + 600000)
         const result = await consolidate(record, day)
         if (!result?.ok) throw Error(result?.message || '每日整理失败')
-      } else nextIncrement.set(cwd, now + 900000)
-      if (settings.model && !signal.aborted && !reviews.status(cwd).running) reviews.start(record, !!daily, true)
+      }
+      if (!settings.model || signal.aborted || reviews.status(cwd).running) return
+      if (!daily && !retry) {
+        nextIncrement.set(cwd, now + 900000)
+        reviews.start(record, false, true)
+        return
+      }
+      // Arm a retry only on an actual failure. Cancellation, unload and quota stops don't arm it.
+      if (retry) config.save({ deepRetry: null })
+      reviews.start(record, true, true)
+      reviews.wait().then(({ failed, cancelled, limited }) => {
+        const current = config.get()
+        if (signal.aborted || cancelled || limited || current?.workspace !== cwd || current.review !== record.review ||
+            !current.daily || current.lastDay !== day) return
+        if (!failed) config.save({ lastDeepDay: day, deepRetry: null })
+        else if (daily) config.save({ deepRetry: { day, at: now + 30 * 60000 } })
+      }).catch(error => ctx.logger?.warn?.(`OPC 复盘状态未保存：${error.message}`))
     })
   }
 
@@ -357,7 +382,14 @@ export function createWorkbench(ctx, root = defaultRoot) {
     tick,
     async close() {
       lifetime.abort()
-      await reviews.wait()
+      // Drain in-flight writes, but an unresponsive third-party service must not hold DSH open.
+      let timer
+      try {
+        await Promise.race([
+          Promise.allSettled([reviews.wait(), changes(() => {}), writes(() => {})]),
+          new Promise(resolve => { timer = setTimeout(resolve, 1500) }),
+        ])
+      } finally { clearTimeout(timer) }
     },
   }
 }

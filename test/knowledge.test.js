@@ -71,7 +71,7 @@ test('拒绝案例文件与技能目录的符号链接',t=>{
   assert.equal(distill(root,{...info,id:'bad'}).ok,false)
   assert.equal(readFileSync(join(root,'repo/entry.txt'),'utf8'),'header\nentry\n')
   const slug=distill(root,info).slug
-  recall(root,'津贴');recall(root,'津贴');evolve(root)
+  recall(root,'津贴','one');recall(root,'津贴','two');evolve(root)
   for(const id of ['a','b','c']) cite(root,slug,id)
   const dir = join(root,'.dsh/skills')
   assert.equal(realpathSync(dir),dir)

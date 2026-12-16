@@ -347,7 +347,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         inset(toggle(t('每日整理 · 北京时间 02:00','Daily consolidation · 02:00 Asia/Shanghai'), snap.daily, checked => {
           if (checked && current.model && !window.confirm(t('每日整理会同时调用已保存的模型进行深度复盘，是否启用？','Also run deep reviews with the saved model every day?'))) return
           run(t('设置每日整理','Schedule daily consolidation'), 'setDaily', reviewArgs(snap, 'setDaily', checked))
-        }), muted(t('该开关立即保存。未配置模型时仅在本地整理，配置后还会自动深度复盘。', 'Saved immediately. Runs locally without a model; also runs a deep review when a model is configured.'))))
+        }), muted(t('立即保存。未选模型时仅本地整理；选定模型后每日深度复盘失败会在当天约 30 分钟后补跑一次，仍受调用上限约束。主动取消不补跑。', 'Saved immediately. Local only without a model. A failed daily deep review may retry once after 30 minutes on the same day, within the call limit. No retry after cancellation.'))))
     }
 
     function About({ snap, t }) {
@@ -387,6 +387,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           ...changes.map(c => h('div', { key: c.id, className: 'inset' },
             split(strong(`${labels(t, c.type)} · ${c.title}`), muted(labels(t, c.status))),
             h('p', null, c.text), c.appliedText && muted(`${t('实际写入','Written')}: ${c.appliedText}`),
+            c.status === 'applied' && c.type !== 'knowledge' && !c.approved && !c.sourceVerified && muted(t('旧版自动规则缺少来源核验，已暂停注入新会话，可回滚。','Legacy automatic rule without verified sources. Not used in new sessions; rollback remains available.')),
             c.taskId && muted(`${t('来源任务','Source task')}: ${taskName(c.taskId)}`), evidence(t, c.evidence),
             c.type === 'project' && c.status === 'pending' && muted(t('应用后将写入项目 AGENTS.md 的托管区。','Applies to the managed section of AGENTS.md.')),
             c.status === 'pending' && row(action(t('应用','Apply'), 'apply', c.id), action(t('忽略','Ignore'), 'ignore', c.id)),

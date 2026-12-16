@@ -34,6 +34,7 @@ export async function knowledgeJob(cwd, action, args = [], signal) {
   await new Promise((resolve) => setImmediate(resolve))
   signal?.throwIfAborted()
   if (action !== 'stats') registerWorkspace(cwd)
+  if (action === 'evolve' || action === 'stats') return knowledge.scanAsync(cwd, action, args[0], signal)
   return knowledge[action](cwd, ...args)
 }
 

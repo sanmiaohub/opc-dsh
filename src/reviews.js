@@ -1,5 +1,5 @@
-import { collect } from './tasks.js'
-import { runReview } from './engine.js'
+import { collect, sessionsUnchanged } from './tasks.js'
+import { abortable, runReview } from './engine.js'
 import { history, saveReview } from './memory.js'
 import { library } from './library.js'
 
@@ -55,7 +55,7 @@ export function createReviews({ ctx, root, signal, write, maintain }) {
     const cwd = record.workspace, settings = settingsFor(record)
     const llm = ctx.get?.('llm')
     if (!settings.model || !llm?.stream) throw Error('请先在项目设置中选择可用的 DSH 复盘模型')
-    const batch = await collect(ctx.sessionController, root, cwd, stop)
+    const batch = await abortable(collect(ctx.sessionController, root, cwd, stop), stop)
     stop.throwIfAborted()
     if (scheduled) batch.tasks = batch.tasks.filter(t => t.status !== '进行中')
     const sessions = batch.tasks.reduce((n, t) => n + t.sessions.length, 0)
@@ -63,12 +63,21 @@ export function createReviews({ ctx, root, signal, write, maintain }) {
     let saved = 0
     const result = await runReview({ llm, cwd, batch, settings, deep, signal: stop,
       previous: history(cwd), library: references(cwd), progress: text => progress(`${prefix} · ${text}`),
-      save: data => write(() => {
-        stop.throwIfAborted()
-        const report = saveReview(cwd, data)
-        saved++
-        return report
-      }),
+      save: async (data, unchanged) => {
+        if (data.auto && data.sessionCount && data.changes.length) {
+          const tasks = batch.tasks.filter(t => data.taskIds.includes(t.id))
+          if (!await abortable(sessionsUnchanged(ctx.sessionController, root, cwd, stop, tasks), stop)) {
+            throw Error('复盘期间会话已变化，请重新复盘')
+          }
+        }
+        return write(() => {
+          stop.throwIfAborted()
+          if (!unchanged()) throw Error('复盘期间归档已变化，请重新复盘')
+          const report = saveReview(cwd, data)
+          saved++
+          return report
+        })
+      },
     })
     stop.throwIfAborted()
     if (saved) {
@@ -76,7 +85,7 @@ export function createReviews({ ctx, root, signal, write, maintain }) {
       const outcome = await maintain(cwd, stop)
       if (!outcome.ok) throw Error(`复盘已保存，整理失败：${outcome.message}`)
     }
-    return `${prefix} · ${result.message}`
+    return { stage: `${prefix} · ${result.message}`, limited: result.limited }
   }
 
   function start(record, deep, scheduled = false) {
@@ -86,10 +95,13 @@ export function createReviews({ ctx, root, signal, write, maintain }) {
     const job = { cwd: record.workspace, running: true, stage: '正在收集工作记录', error: '' }
     current = job
     completion = perform(record, deep, scheduled, stop, stage => { job.stage = stage })
-      .then(message => { job.stage = message }, error => {
+      .then(result => { job.stage = result.stage; job.limited = result.limited }, error => {
         job.stage = stop.aborted ? '已取消，已保存的批次保留' : '复盘失败'
         if (!stop.aborted) job.error = error.message || '复盘异常'
-      }).finally(() => { job.running = false })
+      }).then(() => {
+        job.running = false
+        return { cancelled: stop.aborted, failed: !!job.error, limited: !!job.limited }
+      })
     return { ok: true, ...status(record.workspace) }
   }
 

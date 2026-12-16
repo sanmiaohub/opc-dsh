@@ -57,7 +57,11 @@ function materials(cwd, task, deep) {
   function add(ref, v, cap) {
     if (size >= cap || rows.length >= 50) return
     const text = clean(v, Math.min(deep ? 320 : 660, cap - size))
-    if (text) { rows.push({ ref: `${task.id}/${ref}`, text }); size += text.length }
+    if (text) {
+      const row = { ref: `${task.id}/${ref}`, text }
+      if (text !== v.trim()) row.partial = true
+      rows.push(row); size += text.length
+    }
   }
   const stats = []
   const sessions = (task.sessions ?? []).filter(s => validId(s.id)).slice(0, 12)
@@ -108,6 +112,7 @@ function references(input) {
     })) : undefined
     return { title: clean(r?.title || r?.symptom || r?.meta?.symptom, 80),
       text: clean(r?.text || r?.summary || r?.rootCause || r?.body || r?.meta?.root_cause, 180),
+      detail: r?.rootCause && r?.body ? clean(r.body, 180) : undefined,
       status: clean(r?.status || r?.confidence, 30), changes,
       feedback: clean(typeof feedback === 'string' ? feedback : JSON.stringify(feedback), 120) }
   }).filter(r => r.title || r.text || r.feedback || r.changes?.length)
@@ -119,30 +124,55 @@ function validate(raw, tasks) {
   try { result = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')) } catch { throw Error('复盘模型未返回有效 JSON') }
   const field = (v, n) => typeof v === 'string' && !!v.trim() && v.length <= n && clean(v, n) === v.trim() && !/[<>\r\n]/.test(v)
   if (!result || !field(result.summary, 1200) || !Array.isArray(result.changes) || result.changes.length > 12) throw Error('复盘摘要或建议格式不合规')
-  const refs = new Map(tasks.flatMap(t => t.rows.map(r => [r.ref, r.text])))
+  const refs = new Map(tasks.flatMap(t => t.rows.map(r => [r.ref, r.partial ? '' : r.text])))
   const seen = new Set(), changes = []
   for (const c of result.changes) {
     if (!c || !kinds.has(c.type) || !field(c.text, 600) || !field(c.title, 100) || !validId(c.taskId) ||
         !Array.isArray(c.evidence) || c.evidence.length > 12 || !c.evidence.every(e => refs.has(e)) ||
         !c.evidence.some(e => e.startsWith(`${c.taskId}/`))) throw Error('复盘建议缺少有效依据或字段不合法')
-    const key = c.type + ':' + c.text.trim()
+    const key = JSON.stringify([c.type, c.text.trim(), c.taskId, c.evidence])
     if (seen.has(key)) continue
     seen.add(key)
-    const explicit = c.type === 'preference' && c.explicit === true && c.evidence.some(e =>
-      e.startsWith(`${c.taskId}/`) && e.includes('#user:') && refs.get(e).includes(c.text) && /以后|下次|今后|每次|默认|始终|永远|always|from now on/i.test(c.text))
-    const taskKind = tasks.find(t => t.taskId === c.taskId).kind
-    changes.push({ type: c.type, taskId: c.taskId, taskKind, title: c.title.trim(), text: c.text.trim(), evidence: [...new Set(c.evidence)], explicit })
+    const evidence = [...new Set(c.evidence)]
+    // Only the task's own user words and archived records can support automatic rules.
+    const sourceTexts = evidence.map(ref => ref.startsWith(`${c.taskId}/`) && !ref.includes('#answer:') ? refs.get(ref) : '')
+    const task = tasks.find(t => t.taskId === c.taskId)
+    const latestUser = task.rows.find(r => r.ref.includes('#user:'))
+    const explicit = c.type === 'preference' && c.explicit === true && evidence.some((ref, i) =>
+      ref === latestUser?.ref && sourceTexts[i] === c.text.trim() && /以后|今后|每次|默认|始终|永远|always|from now on/i.test(c.text))
+    const taskKind = task.kind
+    changes.push({ type: c.type, taskId: c.taskId, taskKind, title: c.title.trim(), text: c.text.trim(), evidence, explicit, sourceTexts })
   }
   return { summary: result.summary.trim(), changes }
 }
 
+// Cancellation must release the host even if a provider never settles its promise.
+export async function abortable(promise, signal) {
+  let abort
+  const cancelled = new Promise((_, reject) => {
+    abort = () => reject(signal.reason)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+  })
+  try { return await Promise.race([promise, cancelled]) }
+  finally { signal.removeEventListener('abort', abort) }
+}
+
 async function generate(llm, settings, payload, signal, usage) {
   let raw = '', completed = false, streamed = false
+  const idle = new AbortController()
+  signal = AbortSignal.any([signal, idle.signal])
+  let stream, timer, ended = false
   try {
     const data = { provider: settings.provider, model: settings.model, signal, system, maxTokens: 3200,
       messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }] }
-    for await (const chunk of llm.stream(data)) {
+    stream = llm.stream(data)[Symbol.asyncIterator]()
+    while (true) {
+      timer = setTimeout(() => idle.abort(Error('复盘模型等待超时，请稍后重试')), 60000)
+      const { done, value: chunk } = await abortable(stream.next(), signal)
+      clearTimeout(timer)
       signal.throwIfAborted()
+      if (done) { ended = true; break }
       if (chunk.type === 'text-delta') { raw += chunk.text; streamed = true }
       if (chunk.type === 'block-end' && chunk.block?.type === 'text' && !streamed) raw += chunk.block.text
       if (chunk.type === 'usage') {
@@ -155,10 +185,30 @@ async function generate(llm, settings, payload, signal, usage) {
   } catch {
     signal.throwIfAborted()
     throw Error('复盘模型调用异常，请检查 DSH 模型配置或稍后重试')
+  } finally {
+    clearTimeout(timer)
+    if (!ended) {
+      idle.abort()
+      Promise.resolve().then(() => stream?.return?.()).catch(() => {})
+    }
   }
   signal.throwIfAborted()
   if (!completed) throw Error('模型未正常结束，未应用复盘结果')
   return validate(raw, payload.tasks)
+}
+
+// Ignore a review's own automatic output until it receives feedback or human edits.
+// Otherwise a successful review invalidates its own cache on every timer tick.
+function deepRevision(library, previous) {
+  const generated = new Set(), decisions = []
+  for (const r of previous) for (const c of r.changes ?? []) {
+    if (c.approved || ['ignored', 'rolledback'].includes(c.status)) decisions.push([c.id, c.status, c.text])
+    else if (c.status === 'applied') generated.add(c.type === 'knowledge' ? `case:ai-${c.id}` : `${c.type}:${c.id}`)
+  }
+  const relevant = library.filter(i => !generated.has(i.id) || i.feedback || i.userEdited ||
+    (i.type === 'case' && i.status !== 'unverified'))
+  return digest([decisions, relevant.map(i => [i.id, i.status ?? i.confidence, i.title ?? i.symptom,
+    i.body, i.text, i.rootCause, i.evidence, i.feedback])])
 }
 
 export async function runReview({ llm, cwd, batch, settings, deep = false, signal = new AbortController().signal,
@@ -169,16 +219,23 @@ export async function runReview({ llm, cwd, batch, settings, deep = false, signa
   try {
     const state = load(cwd)
     progress('整理任务、归档和用户纠正，过滤敏感信息')
-    const tasks = batch.tasks.map(t => materials(cwd, t, deep)).filter(t => t.rows.length)
-      .sort((a,b) => a.taskId.localeCompare(b.taskId))
+    const tasks = [], original = new Map()
+    for (const task of batch.tasks) {
+      if (original.size % 10 === 9) await new Promise(resolve => setImmediate(resolve))
+      signal.throwIfAborted()
+      original.set(task.id, task)
+      const sample = materials(cwd, task, deep)
+      if (sample.rows.length) tasks.push(sample)
+    }
+    tasks.sort((a,b) => a.taskId.localeCompare(b.taskId))
     const prior = references(previous), known = references(library)
-    const feedback = known.filter(r => r.feedback && r.feedback !== '{}').map(r => [r.title, r.feedback])
+    const revision = deep ? deepRevision(library, previous) : null
     const groups = []
     for (let i = 0; i < tasks.length; i += deep ? 6 : 1) {
       const group = deep ? tasks.slice(i, i+6) : [tasks[i]]
       if (deep && i && group.length === 1) group.unshift(tasks[i-1])
       const key = `${deep ? 'deep' : 'task'}:${digest(group.map(t => t.taskId))}`
-      const mark = digest([group, deep ? feedback : null])
+      const mark = digest([group, revision])
       if (state.marks[key] !== mark) groups.push({ group, key, mark })
     }
     const skipped = batch.skipped ? `，${batch.skipped} 项资料不完整` : ''
@@ -202,14 +259,20 @@ export async function runReview({ llm, cwd, batch, settings, deep = false, signa
       } finally {
         state.inputTokens = count(state.inputTokens) + usage.inputTokens
         state.outputTokens = count(state.outputTokens) + usage.outputTokens
-        persist(cwd, state)
+        if (!signal.aborted) persist(cwd, state)
       }
       signal.throwIfAborted()
       progress('校验证据并保存复盘结果')
       signal.throwIfAborted()
       const taskIds = group.map(t => t.taskId)
       const sessionCount = batch.tasks.filter(t => taskIds.includes(t.id)).reduce((n,t) => n + (t.sessions?.length ?? 0), 0)
-      const saved = await save({ ...result, usage, auto: settings.auto === true, taskIds, sessionCount, deep })
+      const auto = settings.auto === true && !batch.skipped && taskIds.every(id => {
+        const task = original.get(id)
+        return !task.partial && task.status !== '进行中' && !(task.sessions?.length > 12) && !task.sessions?.some(s => s.partial)
+      })
+      const unchanged = () => group.every(t => digest(t) === digest(materials(cwd, original.get(t.taskId), deep)))
+      const saved = await save({ ...result, usage, auto, taskIds, sessionCount, deep }, unchanged)
+      signal.throwIfAborted()
       if (!saved?.id) throw Error('复盘记录未保存，任务仍待复盘')
       state.marks[key] = mark
       persist(cwd, state)
@@ -219,6 +282,6 @@ export async function runReview({ llm, cwd, batch, settings, deep = false, signa
       signal.throwIfAborted()
     }
     const quota = calls < groups.length ? `今日调用已达上限，剩余 ${groups.length-calls} 批待复盘。` : ''
-    return { message: `${quota}${deep ? '深度' : '增量'}复盘 ${calls} 批，新增 ${suggestions} 条建议，重复 ${duplicates}、拦截 ${rejected}${skipped}，输入 ${input}、输出 ${output} Token；今日已调用 ${state.calls}/${settings.limit} 次` }
+    return { limited: calls < groups.length, message: `${quota}${deep ? '深度' : '增量'}复盘 ${calls} 批，新增 ${suggestions} 条建议，重复 ${duplicates}、拦截 ${rejected}${skipped}，输入 ${input}、输出 ${output} Token；今日已调用 ${state.calls}/${settings.limit} 次` }
   } finally { active.delete(cwd) }
 }

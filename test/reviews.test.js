@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
@@ -53,7 +53,7 @@ async function setup(t) {
     }
     assert.fail('复盘未结束')
   }
-  return { call, host, calls, cwd, other, wait, llm, id }
+  return { call, host, calls, cwd, other, wait, llm, id, ctx, record: () => JSON.parse(readFileSync(join(root, 'config.json'))).spaces[cwd] }
 }
 
 test('从任务关联到知识反馈、确认、流程加载及整次回滚', async t => {
@@ -118,4 +118,82 @@ test('取消、切换项目、排队写请求不跨项目且不保存取消结�
   assert.equal(snap.daily, true); assert.equal(snap.evolution.settings.model, '')
   await call('setWorkspace', cwd, other)
   assert.equal((await call('snapshot')).evolution.settings.model, 'review')
+})
+
+test('模型流忽略取消也能及时卸载；迟到结果不写入且保留已计费次数', {timeout: 2500}, async t => {
+  const { call, llm, cwd, host } = await setup(t)
+  await call('saveReviewSettings', settings)
+  const started = Promise.withResolvers(), stalled = Promise.withResolvers()
+  const real = llm.stream
+  llm.stream = async function* (request) { started.resolve(); await stalled.promise; yield* real(request) }
+  await call('reviewNow'); await started.promise
+  try {
+    const result = await Promise.race([host.close().then(() => 'closed'), new Promise(r => setTimeout(() => r('timeout'), 500))])
+    assert.equal(result, 'closed')
+  } finally { stalled.resolve() }
+  await yieldTurn()
+  const state = JSON.parse(readFileSync(join(cwd, '.workbench/evolution/engine-state.json')))
+  assert.equal(state.calls, 1); assert.deepEqual(state.marks, {})
+  assert.throws(() => readFileSync(join(cwd, '.workbench/evolution/memory.json')), { code: 'ENOENT' })
+})
+
+test('每日深度失败不计成功，半小时后只补一次且不重复本地整理', async t => {
+  const { call, host, llm, record, wait } = await setup(t)
+  await call('saveReviewSettings', settings)
+  const now = Date.parse('2032-12-15T18:00Z')
+  let attempts = 0
+  llm.stream = async function* () { attempts++; throw Error('offline') }
+  await host.tick(now); assert.ok((await wait()).error)
+  const stamp = record().lastEvolution.at
+  assert.equal(record().lastDeepDay, undefined)
+  await host.tick(now + 60000); assert.equal(attempts, 1)
+  await host.tick(now + 1800000); await wait()
+  await host.tick(now + 3600000); await wait()
+  assert.equal(attempts, 2); assert.equal(record().lastEvolution.at, stamp)
+  assert.equal(record().lastDeepDay, undefined)
+})
+
+test('补跑成功才写深度成功日；主动取消不补跑', async t => {
+  const { call, host, llm, record, wait, calls, cwd, id } = await setup(t)
+  await call('saveReviewSettings', settings)
+  const now = Date.parse('2032-12-15T18:00Z'), original = llm.stream
+  llm.stream = async function* () { throw Error('offline') }
+  await host.tick(now); await wait()
+  llm.stream = original
+  await host.tick(now + 1800000); await wait(); await yieldTurn()
+  assert.equal(record().lastDeepDay, '2032-12-16')
+  assert.equal(calls.length, 1)
+  await host.tick(now + 3600000); assert.equal(calls.length, 1)
+  // Unchanged tasks correctly skip the provider, so give tomorrow a new archive.
+  const dir = join(cwd, '.workbench/iterations', id)
+  mkdirSync(dir); writeFileSync(join(dir, 'close.md'), '已完成新增测试')
+  const started = Promise.withResolvers()
+  llm.stream = async function* () { started.resolve(); await new Promise(() => {}) }
+  await host.tick(now + 86400000); await started.promise
+  await call('cancelReview'); await wait()
+  assert.equal(record().deepRetry, null)
+  assert.equal(record().lastDeepDay, '2032-12-16')
+})
+
+test('模型响应前若有新会话内容或归档被修改，不使用过时证据自动生效', async t => {
+  const { call, ctx, llm, id, cwd, wait } = await setup(t)
+  await call('saveReviewSettings', settings)
+  const original = llm.stream, list = ctx.sessionController.list
+  llm.stream = async function* (request) {
+    yield* original(request)
+    ctx.sessionController.list = () => ({items: list().items.map(row => ({...row, updatedAt: 99}))})
+  }
+  await call('reviewNow'); assert.match((await wait()).error, /会话已变化/)
+  ctx.sessionController.list = list
+  llm.stream = async function* (request) {
+    yield* original(request)
+    ctx.sessionController.list = () => ({ items: [...list().items, { cwd, sessionId: 'new-correction', parentSessionId: id, updatedAt: 3 }] })
+  }
+  await call('reviewNow'); assert.match((await wait()).error, /会话已变化/)
+  ctx.sessionController.list = list
+  const dir = join(cwd, '.workbench/iterations', id)
+  mkdirSync(dir)
+  llm.stream = async function* (request) { yield* original(request); writeFileSync(join(dir, 'close.md'), '结论已修正') }
+  await call('reviewNow'); assert.match((await wait()).error, /归档已变化/)
+  assert.equal((await call('snapshot')).evolution.history.length, 0)
 })

@@ -8,7 +8,7 @@ import { evolve, loadCases, recall } from '../src/knowledge.js'
 
 const setup = () => temporary('memory')
 const read = (dir, file) => readFileSync(join(dir, file), 'utf8')
-const entry = (type, text, fields = {}) => ({type, text, title:'景点封面', evidence:['session:original#12'], taskId:'ITER-1', ...fields})
+const entry = (type, text, fields = {}) => ({type, text, title:'景点封面', evidence:['session:original#12'], sourceTexts:[text], taskId:'ITER-1', ...fields})
 const save = (dir, ...changes) => saveReview(dir, {summary:'整理完成', usage:{inputTokens:1}, auto:true, changes})
 const act = (dir, r, action, n) => reviewAction(dir, {reviewId:r.id, action, id:r.changes[n]?.id})
 

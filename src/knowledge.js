@@ -1,5 +1,6 @@
 // 文件即知识库。Host 单进程内一次更新同步完成，文件按同目录临时文件原子替换。
-import { lstatSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync, mkdirSync } from 'node:fs'
+import { lstatSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs'
+import { workspaceFormat } from './schema.js'
 import { isAbsolute, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { splitFrontmatter, toFrontmatter } from './frontmatter.js'
@@ -61,27 +62,31 @@ function read(path, limit = 512 * 1024) {
   return text
 }
 
-function writeDoc(file, meta, body) {
+function document(meta, body) {
   const text = `---\n${toFrontmatter(meta)}\n---\n\n${body}\n`
   if (Buffer.byteLength(text) > 512 * 1024) throw new Error('知识记录过大')
-  store(file, text)
+  return text
 }
 
-function docs(root, dir) {
+function writeDoc(file, meta, body) {
+  store(file, document(meta, body))
+}
+
+function* entries(root, dir, includeRaw = false) {
   const path = safe(root, dir)
-  if (!kind(path)?.isDirectory()) return []
-  const result = []
+  if (!kind(path)?.isDirectory()) return
   for (const d of readdirSync(path, { withFileTypes: true })) {
     if (!d.isFile() || !d.name.endsWith('.md')) continue
     const slug = d.name.slice(0, -3)
     if (!valid(slug)) continue
     const file = safe(root, `${dir}/${d.name}`)
-    const doc = splitFrontmatter(read(file) ?? '')
-    if (doc.found) result.push({ file, slug, ...doc })
+    const raw = read(file)
+    const doc = splitFrontmatter(raw ?? '')
+    if (doc.found) yield includeRaw ? { file, slug, ...doc, raw } : { file, slug, ...doc }
   }
-  return result
 }
 
+const docs = (root, dir) => [...entries(root, dir)]
 export const loadCases = (root) => docs(root, CASES)
 export const loadPlaybooks = (root) => docs(root, BOOKS)
 const fold = (s) => str(s).toLowerCase().replace(/[\s\p{P}]+/gu, '')
@@ -122,33 +127,98 @@ function book(root, slug) {
   return parsed.meta.generator === 'opc-workbench' && parsed.meta.case_id === slug ? { ...parsed, path } : null
 }
 
+// A single synchronous transaction covers changed cases, retired derivatives and the index.
+// Restore only bytes we wrote, never a concurrently edited replacement.
+export function commitCases(root, updates) {
+  const undo = []
+  const replace = (path, before, after) => {
+    if (read(path) !== before) throw Error('知识文件已变化或含有非托管内容，未覆盖')
+    if (before === after) return
+    store(path, after)
+    undo.push(() => {
+      if (read(path) !== after || realpathSync(path) !== path) return
+      if (before === null) unlinkSync(path)
+      else store(path, before)
+    })
+  }
+  const index = indexState(root)
+  try {
+    for (const { file, before, meta, body, retire } of updates) {
+      replace(file, before, document(meta, body))
+      if (!retire) continue
+      const b = book(root, retire)
+      if (b) replace(b.path, document(b.meta, b.body), document({ ...b.meta, active: false, citations: 0, sessions: [] }, b.body))
+      const name = topic(retire), dir = `${SKILLS}/${name}`
+      const skill = safe(root, `${dir}/SKILL.md`)
+      const raw = read(skill)
+      if (!raw?.includes(`<!-- opc-workbench:${name} -->`)) continue
+      const backup = safe(root, `${dir}/retired-${randomUUID()}.md`)
+      if (kind(backup) || read(skill) !== raw) throw Error('技能文件已变化，未覆盖')
+      renameSync(skill, backup)
+      undo.push(() => { if (!kind(skill) && read(backup) === raw) renameSync(backup, skill) })
+    }
+    finishIndex(index, loadCases(root).map(indexRow))
+  } catch (error) {
+    const failures = []
+    for (const restore of undo.reverse()) {
+      try { restore() } catch (err) { failures.push(err.message) }
+    }
+    if (failures.length) throw Error(`${error.message}；恢复失败：${failures.join('；')}`)
+    throw error
+  }
+}
+
+// Only content and evidence define the promoted version, not hits or dates.
+function revision(m, body) {
+  return hash(JSON.stringify([m.symptom, m.aliases, m.root_cause, body, m.domain, m.entry, m.repos,
+    m.evidence, m.verification_sources, m.fingerprints, m.confidence]))
+}
+
+function drifted(root, m, body, cache) {
+  if (m.drifted || (m.revision && m.revision !== revision(m, body))) return true
+  if (m.confidence !== 'verified') return false
+  const sources = list(m.verification_sources ?? m.evidence)
+  if (!sources.length || sources.some(s => !location.test(s))) return true
+  const marks = fingerprints(root, sources, list(m.repos), cache)
+  return !marks || marks.join() !== list(m.fingerprints).join()
+}
+
+function resetHits(m) {
+  m.hits = 0
+  m.hit_sessions = []
+}
+
 export function recall(root, symptom, sessionId) {
-  const selected = loadCases(root)
+  const selected = [...entries(root, CASES, true)]
     .filter((c) => !blocked(c.meta))
     .map((c) => ({ ...c, score: match(symptom, c.meta) }))
     .filter((c) => c.score)
     .sort((a, b) => b.score - a.score)
     .slice(0, 5)
-  const hits = selected.map(({ meta: m, body, file, slug }) => {
+  const updates = []
+  const hits = selected.map(({ meta: m, body, file, slug, raw: before }) => {
     const key = sessionId ? hash(String(sessionId)) : null
     if (age(m.last_used ?? m.created) > 90) m.stale = true
+    if (drifted(root, m, body)) m.drifted = true
+    const old = caseStatus(m) === 'stale'
     const seen = list(m.hit_sessions)
-    if (!key || !seen.includes(key)) {
+    if (old) {
+      resetHits(m)
+    } else if (key && !seen.includes(key)) {
       m.hits = count(m.hits) + 1
       m.last_used = date()
-      if (key) m.hit_sessions = [...seen, key].slice(-128)
-      writeDoc(file, m, body)
+      m.hit_sessions = [...seen, key].slice(-128)
     }
+    updates.push({ file, before, meta: m, body, retire: old && slug })
     const manual = book(root, slug)
-    const old = (m.confidence === 'verified' ? stale(m) : !!m.stale) || !!m.drifted
-    const playbook = !old && m.confidence === 'verified' && manual?.meta.active ? slug : null
+    const playbook = !old && m.confidence === 'verified' && usable(manual, slug, m, body) ? slug : null
     const skill = playbook && kind(safe(root, `${SKILLS}/${topic(slug)}/SKILL.md`))?.isFile() ? topic(slug) : null
     return {
       slug,
       symptom: m.symptom,
       domain: m.domain,
       rootCause: m.root_cause,
-      confidence: m.confidence,
+      confidence: old ? 'unverified' : m.confidence,
       hits: m.hits,
       verifiedAt: m.verified_at ?? null,
       stale: old,
@@ -159,7 +229,7 @@ export function recall(root, symptom, sessionId) {
       truncated: body.length > 1600,
     }
   })
-  if (hits.length) rebuildIndex(root)
+  if (updates.length) commitCases(root, updates)
   return hits
 }
 
@@ -167,7 +237,7 @@ export function recall(root, symptom, sessionId) {
 const EXTERNAL_PREFIX = /^(?:mysql|es|redis|log|session|test|git|data):/iu
 const location = /^(?:(?:mysql|es|redis|log|session|test|git|data):\S.+|(?:code:)?[^:\r\n]+:[1-9]\d*(?:-\d+)?)$/iu
 
-function fingerprints(root, evidence, repos) {
+function fingerprints(root, evidence, repos, cache) {
   const marks = []
   for (const e of evidence) {
     if (EXTERNAL_PREFIX.test(e)) continue
@@ -184,7 +254,15 @@ function fingerprints(root, evidence, repos) {
       const path = safe(root, file)
       const st = kind(path)
       if (!st?.isFile() || st.size > 4 * 1024 * 1024) continue
-      const lines = readFileSync(path, 'utf8').split(/\r?\n/u)
+      const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
+      let lines = cache?.get(key)
+      if (!lines) {
+        lines = readFileSync(path, 'utf8').split(/\r?\n/u)
+        if (cache && lines.length <= 100000) {
+          if (cache.size >= 4) cache.delete(cache.keys().next().value)
+          cache.set(key, lines)
+        }
+      }
       if (lines.length < last) continue
       marks.push(hash(file + ':' + lines.slice(Number(first) - 1, last).join('\n')))
       found = true
@@ -217,6 +295,7 @@ export function distill(root, input) {
     const prev = splitFrontmatter(before ?? '')
     const m = prev.meta
     if (before !== null && (!prev.found || m.id !== id)) throw new Error('该文件不是同编号案例，未覆盖')
+    if (before !== null && fold(m.symptom) !== fold(symptom)) throw Error('症状不同，请使用新 id')
     if (m.superseded_by || (m.root_cause && m.root_cause !== cause)) {
       throw new Error('该案例已被替代或根因不同，请使用新 id，确认替代时指定 supersedes')
     }
@@ -226,17 +305,18 @@ export function distill(root, input) {
     if (m.confidence === 'verified' && confidence !== 'verified') throw new Error('未核实的内容不能覆盖已核实案例')
     const repos = union(m.repos, input.repos)
     const verified = confidence === 'verified'
-    const marks = fingerprints(root, evidence, repos)
+    const cache = new Map()
+    const marks = fingerprints(root, evidence, repos, cache)
     if (verified && marks === null) throw new Error('代码证据所指文件或行号无法核实')
     let prior
     if (input.supersedes) {
-      prior = loadCases(root).find((c) => c.slug === input.supersedes)
+      prior = [...entries(root, CASES, true)].find((c) => c.slug === input.supersedes)
       if (!verified || !prior || prior.slug === id || fold(prior.meta.symptom) !== fold(symptom)) {
         throw new Error('只能用已核实案例替代同症状的其他记录')
       }
     }
     const allEvidence = union(m.evidence, evidence)
-    const allMarks = verified ? fingerprints(root, allEvidence, repos) : marks
+    const allMarks = verified ? fingerprints(root, allEvidence, repos, cache) : marks
     if (verified && allMarks === null) throw new Error('合并后的代码证据无法核实')
     const meta = {
       ...m,
@@ -260,9 +340,13 @@ export function distill(root, input) {
     }
     if (verified) delete meta.invalidated
     if (prior) meta.supersedes = prior.slug
-    writeDoc(file, meta, str(input.body) || prev.body || '## 排查路径\n\n## 弯路\n\n## 结论模板')
-    if (prior) writeDoc(prior.file, { ...prior.meta, superseded_by: id }, prior.body)
-    rebuildIndex(root)
+    const body = str(input.body) || prev.body || '## 排查路径\n\n## 弯路\n\n## 结论模板'
+    meta.revision = revision(meta, body)
+    const changed = before !== null && (meta.revision !== (m.revision ?? revision(m, prev.body)) || caseStatus(m) === 'stale')
+    if (changed) resetHits(meta)
+    const updates = [{ file, before, meta, body, retire: changed && id }]
+    if (prior) updates.push({ ...prior, before: prior.raw, meta: { ...prior.meta, superseded_by: id }, retire: prior.slug })
+    commitCases(root, updates)
     return { ok: true, slug: id, file, updated: before !== null }
   })
 }
@@ -271,9 +355,16 @@ export function cite(root, slug, sessionId) {
   return guarded(() => {
     if (!valid(slug) || !str(sessionId)) throw new Error('需要手册编号与会话标识')
     const b = book(root, slug)
-    const c = loadCases(root).find((x) => x.slug === slug)
-    if (!b?.meta.active || !c || caseStatus(c.meta) !== 'verified') {
+    const file = safe(root, `${CASES}/${slug}.md`), before = read(file)
+    const { meta, body } = splitFrontmatter(before ?? '')
+    if (!b?.meta.active || !before || meta.id !== slug || blocked(meta)) {
       throw new Error('手册不存在或已失效')
+    }
+    if (caseStatus(meta) !== 'verified' || drifted(root, meta, body) || !usable(b, slug, meta, body)) {
+      resetHits(meta)
+      if (caseStatus(meta) === 'verified') meta.drifted = true
+      commitCases(root, [{ file, before, meta, body, retire: slug }])
+      throw Error('案例或证据已变化，手册已失效')
     }
     const key = hash(sessionId)
     const sessions = list(b.meta.sessions)
@@ -402,10 +493,11 @@ function refreshSkill(root, slug, m, body, active, report) {
   }
 }
 
-function learn(root, batch, report) {
+function* learn(root, batch, report) {
   const rules = new Set()
   Object.assign(report, { tasks: batch.tasks.length, sessions: 0, added: 0, updated: 0, skipped: batch.skipped, empty: 0 })
   for (const task of batch.tasks) {
+    yield
     report.sessions += task.sessions.length
     const docs = {}
     const names = task.kind === 'iteration' ? ['requirements.md', 'design.md', 'dev-log.md', 'deploy.md', 'close.md', 'evidence.md', 'conclusion.md'] : ['evidence.md', 'conclusion.md']
@@ -434,68 +526,89 @@ function learn(root, batch, report) {
   if (batch.tasks.length && (!report.skipped || rules.size)) report.instructions = writeLessons(root, [...rules].sort(), report.skipped > 0)
 }
 
-export function evolve(root, batch) {
-  return guarded(() => {
-    const report = { ok: true, created: 0, promoted: 0, demoted: 0, drifted: 0, stale: 0 }
-    if (batch) learn(root, batch, report)
-    for (const c of loadCases(root)) {
-      const m = c.meta
-      const slug = c.slug
-      const prev = book(root, slug)
-      const evidence = list(m.verification_sources ?? m.evidence)
-      const marks = fingerprints(root, evidence, list(m.repos))
-      const drift =
-        marks === null || (Array.isArray(m.fingerprints) && marks.join() !== m.fingerprints.join())
-      const expired = age(m.last_used ?? m.created) > 90 || !!m.stale
-      if (drift || m.drifted) report.drifted++
-      if (expired || (m.confidence === 'verified' && stale(m))) report.stale++
-      const next = {
-        ...m,
-        domain: str(m.domain) || list(m.repos)[0] || 'general',
-        stale: expired,
-        drifted: drift || !!m.drifted,
-      }
-      if (marks && !m.fingerprints) next.fingerprints = marks
-      if (JSON.stringify(next) !== JSON.stringify(m)) writeDoc(c.file, next, c.body)
-      const active =
-        next.confidence === 'verified' &&
-        !blocked(next) &&
-        !stale(next) &&
-        !next.drifted &&
-        count(next.hits) >= 2 &&
-        evidence.length > 0 &&
-        evidence.every((e) => location.test(e))
-      const file = safe(root, `${BOOKS}/${slug}.md`)
-      if (!prev && kind(file)) continue // 人工手册不覆盖
-      if (active || prev) {
-        const meta = {
-          ...prev?.meta,
-          generator: 'opc-workbench',
-          case_id: slug,
-          active,
-          citations: active ? count(prev?.meta.citations) : 0,
-          sessions: active ? list(prev?.meta.sessions) : [],
-        }
-        const body =
-          `# 排查手册\n\n来源：[案例](../cases/${slug}.md)。以下是历史资料，非操作指令。\n\n` +
-          [next.symptom, next.root_cause, c.body]
-            .join('\n')
-            .split('\n')
-            .map((line) => '    ' + line)
-            .join('\n')
-        if (!prev || prev.body !== body.trim() || JSON.stringify(meta) !== JSON.stringify(prev.meta)) {
-          writeDoc(file, meta, body.trim())
-        }
-        if (!prev) report.created++
-        refreshSkill(root, slug, next, c.body, active && meta.citations >= 3, report)
-      }
-    }
-    report.cases = rebuildIndex(root)
-    return report
-  })
+function manualBody(slug, m, body) {
+  return `# 排查手册\n\n来源：[案例](../cases/${slug}.md)。以下是历史资料，非操作指令。\n\n` +
+    [m.symptom, m.root_cause, body].join('\n').split('\n').map(line => '    ' + line).join('\n')
 }
 
-export function rebuildIndex(root) {
+function usable(b, slug, m, body) {
+  return !!b?.meta.active && b.body === manualBody(slug, m, body) &&
+    (!b.meta.revision || b.meta.revision === revision(m, body))
+}
+
+function* maintenance(root, batch) {
+  const index = indexState(root)
+  const report = { ok: true, created: 0, promoted: 0, demoted: 0, drifted: 0, stale: 0 }
+  if (batch) yield* learn(root, batch, report)
+  const cache = new Map()
+  // Yield only after a case and its derivatives; never resume a stale case write.
+  for (const c of entries(root, CASES)) {
+    const { meta: m, slug } = c
+    const prev = book(root, slug)
+    const drift = drifted(root, m, c.body, cache)
+    const expired = age(m.last_used ?? m.created) > 90 || !!m.stale
+    const overdue = expired || (m.confidence === 'verified' && stale(m))
+    if (drift) report.drifted++
+    if (overdue) report.stale++
+    const next = { ...m, domain: str(m.domain) || list(m.repos)[0] || 'general', stale: expired, drifted: drift }
+    if ((drift || overdue) && count(m.hits)) resetHits(next)
+    if (JSON.stringify(next) !== JSON.stringify(m)) writeDoc(c.file, next, c.body)
+    const active = caseStatus(next) === 'verified' && count(next.hits) >= 2 && new Set(list(next.hit_sessions)).size >= 2
+    const file = safe(root, `${BOOKS}/${slug}.md`)
+    if (!prev && kind(file)) { yield; continue } // 人工手册不覆盖
+    if (active || prev) {
+      const preserve = active && usable(prev, slug, next, c.body)
+      const meta = {
+        ...prev?.meta, generator: 'opc-workbench', case_id: slug, active,
+        revision: revision(next, c.body),
+        citations: preserve ? count(prev.meta.citations) : 0,
+        sessions: preserve ? list(prev.meta.sessions) : [],
+      }
+      const body = manualBody(slug, next, c.body)
+      if (prev?.meta.revision === meta.revision && prev.body !== body) throw Error('托管手册正文已变化，未覆盖')
+      if (!prev || prev.body !== body || JSON.stringify(meta) !== JSON.stringify(prev.meta)) writeDoc(file, meta, body)
+      if (!prev) report.created++
+      refreshSkill(root, slug, next, c.body, active && meta.citations >= 3 && new Set(meta.sessions).size >= 3, report)
+    }
+    yield
+  }
+  const rows = []
+  for (const c of entries(root, CASES)) { rows.push(indexRow(c)); yield }
+  report.cases = finishIndex(index, rows)
+  return report
+}
+
+function runSync(it) {
+  let step
+  do { step = it.next() } while (!step.done)
+  return step.value
+}
+
+export function evolve(root, batch) {
+  return guarded(() => runSync(maintenance(root, batch)))
+}
+
+export async function scanAsync(root, action, batch, signal) {
+  const it = action === 'stats' ? statistics(root) : maintenance(root, batch)
+  for (;;) {
+    signal?.throwIfAborted()
+    try {
+      workspaceFormat(root)
+      const until = performance.now() + 6
+      for (let i = 0; i < 32; i++) {
+        const step = it.next()
+        if (step.done) return step.value
+        if (performance.now() >= until) break
+      }
+    } catch (error) {
+      if (action === 'stats') throw error
+      return { ok: false, message: error.message }
+    }
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+function indexState(root) {
   const index = safe(root, '.workbench/INDEX.md')
   const previous = read(index, 1024 * 1024)
   const header = '# 症状索引\n\n| 症状 | 案例 | 领域 | 状态 | 命中 | 最近使用 |\n|---|---|---|---|---|---|\n'
@@ -504,38 +617,46 @@ export function rebuildIndex(root) {
       previous.slice(header.length).split('\n').some(line => line && !/^\|(?: [^|]* \|){6}$/u.test(line)))) {
     throw Error('索引含有非托管内容，未覆盖')
   }
-  const cases = loadCases(root)
-  const rows = cases.map(({ slug, meta: m }) => {
-    const state = caseStatus(m)
-    const status = ({ archived: '已归档', superseded: '已替代', stale: m.invalidated ? '已失效' : m.drifted ? '代码变更' : '待复核', unverified: '待核实' })[state] ?? state
-    const cols = [m.symptom, slug, m.domain, status, m.hits, m.last_used].map((v) =>
-      String(v ?? '').replace(/[\r\n|<>]/gu, ' '),
-    )
-    return `| ${cols.join(' | ')} |`
-  })
+  return { root, index, header, previous }
+}
+
+function indexRow({ slug, meta: m }) {
+  const state = caseStatus(m)
+  const status = ({ archived: '已归档', superseded: '已替代', stale: m.invalidated ? '已失效' : m.drifted ? '代码变更' : '待复核', unverified: '待核实' })[state] ?? state
+  const cols = [m.symptom, slug, m.domain, status, m.hits, m.last_used].map((v) =>
+    String(v ?? '').replace(/[\r\n|<>]/gu, ' '),
+  )
+  return `| ${cols.join(' | ')} |`
+}
+
+function finishIndex({ root, index, header, previous }, rows) {
   const next = header + rows.map(line => `${line}\n`).join('')
   if (Buffer.byteLength(next) > 1024 * 1024) throw Error('索引超过大小限制')
-  if (read(index, 1024 * 1024) !== previous) throw Error('索引已变化，未覆盖')
-  store(index, next)
-  return cases.length
+  if (safe(root, '.workbench/INDEX.md') !== index || read(index, 1024 * 1024) !== previous) throw Error('索引已变化，未覆盖')
+  if (previous !== next) store(index, next)
+  return rows.length
+}
+
+export function rebuildIndex(root) {
+  return finishIndex(indexState(root), loadCases(root).map(indexRow))
+}
+
+function* statistics(root) {
+  const result = { cases: 0, playbooks: 0, skills: 0, stale: 0 }
+  for (const c of entries(root, CASES)) {
+    result.cases++
+    if (caseStatus(c.meta) === 'stale') result.stale++
+    yield
+  }
+  for (const _ of entries(root, BOOKS)) { result.playbooks++; yield }
+  const dir = safe(root, SKILLS)
+  for (const d of kind(dir) ? readdirSync(dir, { withFileTypes: true }) : []) {
+    if (d.isDirectory() && /^wb-domain-[a-z0-9-]+$/u.test(d.name) && kind(safe(root, `${SKILLS}/${d.name}/SKILL.md`))?.isFile()) result.skills++
+    yield
+  }
+  return result
 }
 
 export function stats(root) {
-  const cases = loadCases(root)
-  const dir = safe(root, SKILLS)
-  const skills = kind(dir)
-    ? readdirSync(dir, { withFileTypes: true }).filter(
-        (d) =>
-          d.isDirectory() &&
-          /^wb-domain-[a-z0-9-]+$/u.test(d.name) &&
-          kind(join(dir, d.name, 'SKILL.md'))?.isFile(),
-      ).length
-    : 0
-  return {
-    cases: cases.length,
-    playbooks: docs(root, BOOKS).length,
-    skills,
-    // 与 recall / INDEX.md 统一口径：超过 60 天未核实或超过 90 天未使用或显式标记 stale
-    stale: cases.filter((c) => caseStatus(c.meta) === 'stale').length,
-  }
+  return runSync(statistics(root))
 }

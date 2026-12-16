@@ -87,3 +87,39 @@ test('拒绝跨目录、复盘状态软链，空任务不开销模型', async()=
   symlinkSync(join(options.cwd,'elsewhere'), join(options.cwd,'.workbench/evolution/engine-state.json'))
   await assert.rejects(runReview(options),/状态/);assert.equal(requests.length,0)
 })
+
+test('深度标记涵盖知识正文、核实状态与人工处置，不被本轮自动产出反复触发', async () => {
+  const { options, requests } = setup()
+  const entry = { id: 'case:source', title: '订单', rootCause: '已核对', body: '旧记录', status: 'unverified' }
+  const deep = { ...options, library: [entry], previous: [], deep: true }
+  await runReview(deep)
+  const change = { id: 'one', type: 'knowledge', text: 'AI 线索', status: 'applied' }
+  deep.previous.push({ changes: [change] })
+  deep.library.push({ id: 'case:ai-one', type: 'case', status: 'unverified', body: 'AI 线索' })
+  await runReview(deep); assert.equal(requests.length, 1)
+  entry.body = '人工修订'; await runReview(deep)
+  assert.match(requests[1].messages[0].content[0].text, /人工修订/)
+  entry.status = 'verified'; await runReview(deep)
+  change.status = 'rolledback'; deep.library.pop(); await runReview(deep)
+  await runReview(deep); assert.equal(requests.length, 4)
+})
+
+test('不完整材料不能自动生效，助手回答和截取的偏好不是用户确认', async () => {
+  const {options, task, saved, model, output} = setup()
+  task.partial = true; task.sessions[0].users = ['以后交付请先给结论，但仅限本次']
+  await runReview({ ...options, llm: model(p => {
+    const r = output(p); r.changes[0].evidence.push('alpha/s1#answer:1'); return r
+  }) })
+  assert.equal(saved[0].auto, false)
+  assert.equal(saved[0].changes[0].explicit, false)
+  assert.equal(saved[0].changes[0].sourceTexts[1], '')
+})
+
+test('模型只引用旧要求时，不用它覆盖后来的用户纠正', async () => {
+  const {options, task, saved, model, output} = setup()
+  task.sessions[0].users = ['以后交付请先给结论', '我改主意了，今后先说依据']
+  await runReview({ ...options, llm: model(p => {
+    const r = output(p); r.changes[0].evidence = ['alpha/s1#user:1']; return r
+  }) })
+  assert.equal(saved[0].changes[0].explicit, false)
+})

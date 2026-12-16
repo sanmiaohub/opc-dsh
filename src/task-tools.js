@@ -83,6 +83,7 @@ export function scopedTools(ctx, root, job) {
     effects.set(agent, () => dispose.dispose())
     await dispose
     if (!ready) throw Error('知识工具未就绪，请检查会话预设')
+    return effects.get(agent)
   }
   ctx.on('agent/created', async ({ agent }) => {
     await bind(agent, sessionBinding(root, agent.id))

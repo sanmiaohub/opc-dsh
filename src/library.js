@@ -1,10 +1,9 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { history } from './memory.js'
 import { formats } from './schema.js'
 import { splitFrontmatter, toFrontmatter } from './frontmatter.js'
 import {
-  caseStatus, knowledgePath, loadCases, loadPlaybooks, readKnowledge, rebuildIndex, skillName, storeKnowledge,
+  caseStatus, knowledgePath, loadCases, loadPlaybooks, readKnowledge, commitCases, skillName, storeKnowledge,
 } from './knowledge.js'
 
 const ledger = '.workbench/evolution/feedback.json'
@@ -43,7 +42,7 @@ function caseRow(c) {
   return { id: `case:${slug}`, type: 'case', title: text(m.symptom) || slug, status: caseStatus(m),
     domain: text(m.domain), repos: evidenceOf(m.repos), entry: text(m.entry), rootCause: text(m.root_cause),
     updatedAt: text(m.updated_at) || text(m.last_used) || text(m.created),
-    body, evidence: evidenceOf(m.evidence), hits: count(m.hits), editable: editable(c) }
+    body, evidence: evidenceOf(m.evidence), hits: count(m.hits), editable: editable(c), userEdited: !!m.user_edited }
 }
 
 // The same AI case appears in both history and cases/. The file is authoritative;
@@ -80,7 +79,7 @@ function rows(cwd, entries) {
   const seen = new Set()
   for (const review of history(cwd)) {
     for (const c of review.changes) {
-      if (c.status !== 'applied' || c.type === 'knowledge') continue
+      if (c.status !== 'applied' || c.type === 'knowledge' || (!c.approved && !c.sourceVerified)) continue
       const body = text(c.approved ? c.text : c.appliedText)
       const key = `${c.type}:${body}`
       if (!body || seen.has(key)) continue
@@ -130,45 +129,12 @@ export function knowledgeAction(cwd, { id, action, body, expectedBody }) {
     if (!text(body) || body.includes('\0')) throw Error('案例正文无效')
     if (text(body) === c.body) return { ...caseRow(c), feedback }
     c.body = text(body)
+    delete c.meta.revision
     Object.assign(c.meta, { user_edited: true, updated_at: new Date().toISOString().slice(0, 10), confidence: 'unverified', verified_at: null })
   } else if (action === 'archive') c.meta.archived = true
   else Object.assign(c.meta, { stale: true, invalidated: true })
-  const next = document(c.meta, c.body)
-  if (Buffer.byteLength(next) > 512 * 1024) throw Error('知识记录过大')
-
-  // Deactivate only the derived files of this case. Do not run a global evolve,
-  // re-promote other entries, rewrite a hand-authored manual or delete a skill.
-  const book = knowledgePath(cwd, `.workbench/playbooks/${c.slug}.md`)
-  const oldBook = readKnowledge(book)
-  const { meta, body: bookBody } = splitFrontmatter(oldBook ?? '')
-  let newBook = oldBook
-  if (meta.generator === 'opc-workbench' && meta.case_id === c.slug && meta.active === true) {
-    if (document(meta, bookBody) !== oldBook) throw Error('手册含有非托管内容，未覆盖')
-    newBook = document({ ...meta, active: false, citations: 0, sessions: [] }, bookBody)
-  }
-  const name = skillName(c.slug), folder = `.dsh/skills/${name}`
-  const skill = knowledgePath(cwd, `${folder}/SKILL.md`)
-  const oldSkill = readKnowledge(skill)
-  const retired = knowledgePath(cwd, `${folder}/retired-${randomUUID()}.md`)
-  const undo = []
-  function replace(path, oldValue, newValue) {
-    if (oldValue === newValue) return
-    if (readKnowledge(path) !== oldValue) throw Error('知识文件已变化或含有非托管内容，未覆盖')
-    storeKnowledge(path, newValue)
-    undo.push(() => { if (readKnowledge(path) === newValue) storeKnowledge(path, oldValue) })
-  }
-  try {
-    replace(c.file, before, next)
-    replace(book, oldBook, newBook)
-    if (oldSkill?.includes(`<!-- opc-workbench:${name} -->`)) {
-      if (stat(retired) || readKnowledge(skill) !== oldSkill) throw Error('技能文件已变化，未覆盖')
-      renameSync(skill, retired)
-      undo.push(() => { if (!stat(skill) && readKnowledge(retired) === oldSkill) renameSync(retired, skill) })
-    }
-    rebuildIndex(cwd)
-  } catch (error) {
-    for (const restore of undo.reverse()) restore()
-    throw error
-  }
+  c.meta.hits = 0
+  c.meta.hit_sessions = []
+  commitCases(cwd, [{ ...c, before, retire: c.slug }])
   return { ...caseRow(c), feedback }
 }

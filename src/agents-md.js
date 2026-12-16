@@ -38,13 +38,14 @@ const paths = [
   'tests',
 ]
 
-async function mapRepo(root, repo) {
+async function mapRepo(root, repo, signal) {
   if (repo.dir !== deriveDir(repo.url)) throw Error('仓库目录与配置不匹配')
   const cwd = join(root, repo.dir)
-  const state = await repoState(repo.dir, root)
+  const state = await repoState(repo.dir, root, signal)
   const present = []
   if (state.head !== '?') {
     for (const name of [...Object.keys(clues), ...paths]) {
+      signal?.throwIfAborted()
       try {
         const info = await lstat(join(cwd, name))
         if (info.isFile() || info.isDirectory()) present.push(name)
@@ -63,9 +64,9 @@ async function mapRepo(root, repo) {
   }
 }
 
-export async function renderManaged(record) {
+export async function renderManaged(record, signal) {
   const repos = []
-  for (const repo of record.repos) repos.push(await mapRepo(record.workspace, repo))
+  for (const repo of record.repos) repos.push(await mapRepo(record.workspace, repo, signal))
   const table =
     repos.length === 0
       ? '（尚未配置仓库）'
@@ -133,10 +134,12 @@ export function inspectAgentsMd(workspace) {
   }
 }
 
-export async function writeAgentsMd(record) {
+export async function writeAgentsMd(record, signal) {
+  signal?.throwIfAborted()
   const file = join(record.workspace, 'AGENTS.md')
   const prev = read(file)
-  const block = await renderManaged(record)
+  const block = await renderManaged(record, signal)
+  signal?.throwIfAborted()
   workspaceFormat(record.workspace)
   if (realpathSync(record.workspace) !== record.workspace || read(file) !== prev) {
     throw Error('工作说明或目录已变更，请重试')

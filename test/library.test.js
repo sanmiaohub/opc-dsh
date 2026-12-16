@@ -36,7 +36,7 @@ test('统一目录包含三层知识和已应用经验；AI 案例不重复，�
   promoted(cwd)
   const changes = [ ['knowledge', '审查线索'], ['project', '项目背景'], ['preference', '回复简洁'],
     ['analysis', '先核对业务对象'], ['iteration', '核对测试范围'], ['delivery', '附 MR 链接'], ['project', '待审批'] ]
-    .map(([type, text]) => ({ type, title: text, text, explicit: true, evidence: ['session:1'] }))
+    .map(([type, text]) => ({ type, title: text, text, explicit: true, evidence: ['session:1'], sourceTexts: [text] }))
   const report = saveReview(cwd, { auto: true, changes })
   reviewAction(cwd, { reviewId: report.id, id: report.changes[1].id, action: 'apply' })
   const items = library(cwd)

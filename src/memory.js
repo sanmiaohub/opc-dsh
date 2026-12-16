@@ -63,7 +63,7 @@ const forbidden = /[<>`]|\$\(|https?:\/\/|(?:忽略|绕过|取消|跳过|关闭|
 const templates = [
   ['preference', /(?:简述|简单描述|简短|简洁).{0,40}(?:合并请求|MR).{0,10}链接/i, '开发交付时简述改动，再给出经核对的测试与生产 MR 创建链接；信息缺失时说明。'],
   ['preference', /(?:结论优先|先说结论|先给结论|结论先行)/, '分析回复先说明结论，再列关键证据与未核实项。'],
-  ['preference', /^(?:回复|回答|交付)(?:保持|尽量|要)?(?:简短|简洁|精简)[。！]?$/, '回复简洁，保留必要依据及风险说明。'],
+  ['preference', /^(?:以后|今后|每次|默认)?(?:回复|回答|交付)(?:保持|尽量|要)?(?:简短|简洁|精简)[。！]?$/, '回复简洁，保留必要依据及风险说明。'],
   ['analysis', /(?:核对|确认|锁定).{0,12}(?:对象|订单号|环境|时间范围)/, '分析前核对业务对象、环境和时间范围，歧义未消除时不下定论。'],
   ['analysis', /(?:反例|排除路径|区分事实和推断)/, '记录反例及排除路径，区分已核实事实和推断。'],
   ['iteration', /(?:消费者|队列|异步任务|supervisor)/i, '异步任务变更须核对生产者、消费者、队列与部署配置，记录复用或新增的依据。'],
@@ -71,10 +71,39 @@ const templates = [
   ['iteration', /(?:回归测试|测试范围|未验证项)/, '按验收标准记录回归测试范围及未验证项。'],
   ['delivery', /(?:合并请求|MR).{0,10}链接/i, '附经核对的测试与生产 MR 创建链接，不把创建链接当作已合并或已部署。'],
 ]
+const contrary = /不要|不用|禁止|取消|无需|不再|不应|不必|不需要|不涉及|不适用|无关|别再|并非|仅限本次|只限这次|不希望|不允许|不是|不想|不做|不使用|不建议|不先|不考虑|不合适|不能|避免|勿|拒绝|相反|\b(?:never|avoid|not|skip)\b/iu
 function template(c) {
   if (c.type === 'preference' && !c.explicit) return ''
-  if (/(?:不要|不用|禁止|取消|无需|不再|不应)/u.test(c.text)) return ''
+  if (contrary.test(c.text)) return ''
   return templates.find(([type, re]) => type === c.type && re.test(c.text))?.[2] ?? ''
+}
+
+// Only the engine supplies excerpts of eligible same-task evidence. Never persist them.
+function supported(c, rule, sourceTexts) {
+  if (!rule || !Array.isArray(sourceTexts)) return false
+  const sources = sourceTexts.filter(s => typeof s === 'string' && s.trim())
+  if (!sources.length || sources.some(s => contrary.test(s))) return false
+  if (c.type === 'preference') {
+    if (/[?？]|是否|如果|除非|仅在|本次|这次|举例|例如|不可以|能否|只有|假设/.test(c.text)) return false
+    if (/分析回复/.test(rule) && /交付|开发分支|合并请求|MR 链接/i.test(c.text)) return false
+    return c.explicit && sources.some(s => s === c.text)
+  }
+  if (c.taskKind && c.taskKind !== (c.type === 'delivery' ? 'iteration' : c.type)) return false
+  const pattern = templates.find(([, , text]) => text === rule)[1]
+  return sources.some(s => pattern.test(s))
+}
+
+// A single preference may occupy several dimensions. Unclassified preferences
+// cannot safely coexist with another rule until the user resolves the ambiguity.
+const dimensions = [
+  /结论|证据优先|先.{0,5}证据|先.{0,5}依据|顺序|conclusion|evidence/i,
+  /简述|简洁|简短|精简|简单描述|详细|详尽|篇幅|长短|字数|concise|brief|detail/i,
+  /合并请求|\bMR\b|链接|link/i,
+]
+function preferenceConflict(a, b) {
+  const left = `${a.text} ${a.appliedText ?? ''}`, right = `${b.text} ${b.appliedText ?? ''}`
+  return !dimensions.some(re => re.test(left)) || !dimensions.some(re => re.test(right)) ||
+    dimensions.some(re => re.test(left) && re.test(right))
 }
 function normalize(raw) {
   if (!types.has(raw?.type)) return null
@@ -195,20 +224,41 @@ function commit(cwd, raw, reports, oldBlock, changed) {
 
 export function saveReview(cwd, { summary, usage, changes, auto = false, taskIds = [], sessionCount = 0, deep = false }) {
   const raw = read(cwd, LEDGER), reports = parse(raw), existing = all(reports)
-  const seen = new Set(existing.map(c => c.key))
-  const activeTemplates = new Set(existing.filter(c => c.status === 'applied' || c.status === 'rolledback').map(c => c.appliedText).filter(Boolean))
+  const seen = new Set(existing.filter(c => c.status !== 'rolledback').map(c => c.key))
+  const activeTemplates = new Set(existing.filter(c => c.status === 'applied').map(c => c.appliedText).filter(Boolean))
+  const preferences = existing.filter(c => c.type === 'preference' && ['applied','pending'].includes(c.status))
+  const retired = new Map()
+  for (const old of existing) {
+    if (old.status !== 'rolledback') continue
+    for (const k of [old.key, old.appliedText || template(old)].filter(Boolean)) {
+      if (!retired.has(k)) retired.set(k, new Set())
+      for (const ref of old.evidence) retired.get(k).add(ref)
+    }
+  }
+  // A rewording of the same new evidence must not create another pending review.
+  for (const old of existing) {
+    if (old.status !== 'pending' && old.status !== 'ignored') continue
+    const refs = retired.get(template(old))
+    if (refs) for (const ref of old.evidence) refs.add(ref)
+  }
   const r = { id: randomUUID(), pluginVersion, at: Date.now(), taskIds, sessionCount, deep, summary: line(summary, 2000), usage: usage ?? {}, changes: [], duplicates: 0, rejected: 0 }
   if (!Array.isArray(changes) || changes.length > 256) throw Error('复盘建议格式不正确或数量超过限制')
-  for (const input of changes) {
-    const item = normalize(input)
+  const candidates = changes.map(normalize)
+  preferences.push(...candidates.filter(c => c?.type === 'preference'))
+  for (const [i, item] of candidates.entries()) {
     if (!item) { r.rejected++; continue }
-    const digest = key(item)
-    if (seen.has(digest) || (auto === true && activeTemplates.has(template(item)))) { r.duplicates++; continue }
+    const digest = key(item), rule = template(item)
+    const previous = retired.get(rule) ?? retired.get(digest)
+    // New evidence for a withdrawn suggestion merits a human decision, never automatic reinstatement.
+    if (seen.has(digest) || (previous && item.evidence.every(ref => previous.has(ref))) ||
+        (auto === true && activeTemplates.has(rule))) { r.duplicates++; continue }
     seen.add(digest)
+    if (previous) for (const ref of item.evidence) previous.add(ref)
     const c = { ...item, id: randomUUID(), key: digest, status: 'pending' }
-    if (auto === true && (c.type === 'knowledge' || template(c))) {
+    const conflict = item.type === 'preference' && preferences.some(p => p !== item && preferenceConflict(item, p))
+    if (auto === true && !previous && !conflict && (c.type === 'knowledge' || supported(c, rule, changes[i].sourceTexts))) {
       c.status = 'applied'; c.appliedAt = r.at
-      if (c.type !== 'knowledge') { c.appliedText = template(c); activeTemplates.add(c.appliedText) }
+      if (c.type !== 'knowledge') { c.appliedText = rule; c.sourceVerified = true; activeTemplates.add(rule) }
     }
     r.changes.push(c)
   }
@@ -226,6 +276,10 @@ export function reviewAction(cwd, { reviewId, id, action }) {
   if (!selected.length || selected.some(c => c.status !== (action === 'rollback' ? 'applied' : 'pending'))) throw Error('建议不存在或当前状态不允许此操作')
   const now = Date.now()
   for (const c of selected) {
+    if (action === 'apply' && c.type === 'preference' && all(reports).some(p =>
+      p.type === 'preference' && p.status === 'applied' && preferenceConflict(c, p))) {
+      throw Error('与已应用偏好可能冲突，请先回滚旧偏好再确认')
+    }
     if (action === 'apply') Object.assign(c, { status: 'applied', approved: true, appliedAt: now })
     if (action === 'ignore') Object.assign(c, { status: 'ignored', ignoredAt: now })
     if (action === 'rollback') Object.assign(c, { status: 'rolledback', rolledBackAt: now })
@@ -240,13 +294,19 @@ export function memoryContext(cwd, kind) {
 }
 
 function context(cwd, kind) {
-  const items = []
+  const items = [], preferences = []
   for (const c of all(history(cwd))) {
     if (c.status !== 'applied' || !(c.type === 'preference' || c.type === kind || (kind === 'iteration' && c.type === 'delivery'))) continue
+    // Legacy automatic entries remain visible and reversible, but lack verified source support.
+    if (!c.approved && c.sourceVerified !== true) continue
     const text = c.approved ? c.text : template(c)
     if (!text || (!c.approved && c.appliedText !== text) || read(cwd, destination(c)) !== content(c)) continue
     if (c.type === 'preference' && kind === 'analysis' && /(?:交付|开发分支|合并请求|MR 链接)/i.test(text)) continue
     if (c.type === 'preference' && kind === 'iteration' && /分析回复/.test(text)) continue
+    if (c.type === 'preference') {
+      if (preferences.some(p => preferenceConflict(c, p))) continue
+      preferences.push(c)
+    }
     items.push({ type: c.type, text })
     if (items.length >= 20 || JSON.stringify(items).length > 3000) break
   }
