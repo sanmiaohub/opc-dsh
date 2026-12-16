@@ -67,99 +67,324 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
     const { call, repoArgs, latest, related, candidates, filterLibrary, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
-      .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--brand:var(--dsw-alias-brand-primary);width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:146px}
-      .opc-dsh * {box-sizing:border-box;min-width:0}
-      .opc-dsh .inner,.opc-dsh main {max-width:960px;margin:auto;padding:0 30px}
-      .opc-dsh main {padding-bottom:60px}
-      .opc-dsh h1,.opc-dsh h2,.opc-dsh p {margin:0}
-      .opc-dsh h1 {font-size:18px;font-weight:620;letter-spacing:-.3px}
-      .opc-dsh h2 {font-size:16px;font-weight:600}
-      .opc-dsh header {position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
-      .opc-dsh .line,.opc-dsh .split,.opc-dsh .project {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-      .opc-dsh .split {justify-content:space-between}
-      .opc-dsh .project {flex-wrap:nowrap;padding:18px 0 12px;gap:12px}
-      .opc-dsh .summary {display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
-      .opc-dsh .summary b {color:var(--fg);font-weight:600}
-      .opc-dsh .identity {display:block;font-size:12px;line-height:18px;color:var(--sub)}
-      .opc-dsh summary {cursor:pointer}
-      .opc-dsh .mark {background:var(--soft);display:grid;place-items:center;border-radius:12px;flex:none;width:40px;height:40px}
-      .opc-dsh .truncate {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .opc-dsh [role=tablist] {display:flex;gap:24px;overflow-x:auto}
-      .opc-dsh button[role=tab] {border:0;border-bottom:2px solid transparent;background:none;border-radius:0;padding:8px 2px 10px;flex:none;font-size:14px;color:var(--sub);outline-offset:-3px}
-      .opc-dsh button[role=tab][aria-selected=true] {font-weight:600;color:var(--fg);border-color:var(--brand)}
-      .opc-dsh .grow {flex:1 1 0}
-      .opc-dsh .space {flex:1 1 220px}
-      .opc-dsh section {padding:22px 0;border-bottom:1px solid var(--line);display:grid;gap:14px}
-      .opc-dsh section:last-child {border:0}
-      .opc-dsh .stack,.opc-dsh .inset,.opc-dsh article {display:grid;gap:10px}
-      .opc-dsh .inset {padding:14px;background:var(--soft);border-radius:12px}
-      .opc-dsh .pill {border-radius:6px;padding:2px 7px;color:var(--sub);background:var(--soft);font-size:12px}
-      .opc-dsh article {border:1px solid var(--line);padding:14px 16px;border-radius:12px}
-      .opc-dsh article strong {font-size:14px;font-weight:580}
-      .opc-dsh .inline {white-space:pre-wrap;max-height:360px;overflow:auto}
-      .opc-dsh .filters {display:grid;grid-template-columns:1fr minmax(120px,20%) minmax(120px,20%);gap:8px;align-items:end}
-      .opc-dsh .end {align-items:end}
-      .opc-dsh .muted,.opc-dsh small,.opc-dsh .field {font-size:13px;color:var(--sub)}
-      .opc-dsh .field {display:grid;gap:5px}
-      .opc-dsh code,.opc-dsh pre {font:12px/1.65 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap}
-      .opc-dsh pre {max-height:320px;overflow:auto;padding:14px;background:var(--dsw-alias-bg-layer-1);border-radius:9px;margin:0}
-      .opc-dsh input:not([type=checkbox]),.opc-dsh textarea,.opc-dsh select,.opc-dsh button {border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;padding:7px 11px;line-height:20px}
-      .opc-dsh button {display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:6px 12px;font-size:13px;font-weight:500;max-width:100%;overflow-wrap:anywhere}
-      .opc-dsh button.light {color:var(--sub);background:none;border-color:transparent;padding:5px 7px}
-      .opc-dsh button.main {background:var(--fg);color:var(--bg);border-color:var(--fg)}
-      .opc-dsh button:not(:disabled):hover {background:var(--dsw-alias-bg-layer-2);color:var(--fg)}
-      .opc-dsh button:disabled {cursor:not-allowed;opacity:.48}
-      .opc-dsh :focus-visible {outline:2px solid var(--brand);outline-offset:2px}
-      .opc-dsh input,.opc-dsh textarea,.opc-dsh progress {width:100%;accent-color:var(--brand)}
-      .opc-dsh textarea {resize:vertical;min-height:82px}
-      .opc-dsh input[type=checkbox] {width:16px;height:16px;margin:0;flex:none}
-      .opc-dsh .chip {display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:13px}
-      .opc-dsh .group {display:grid;gap:10px;grid-template-columns:95px 1fr;align-items:center}
-      .opc-dsh .slot {display:grid;gap:8px;align-items:center}
-      .opc-dsh .slot label.slot {grid-template-columns:110px minmax(160px,280px) minmax(0,1fr)}
-      .opc-dsh .slot label.slot .field {font-size:13px;color:var(--sub)}
-      .opc-dsh .slot select {width:100%;min-width:0}
-      .opc-dsh .picked {font:12px/1.4 ui-monospace,monospace;color:var(--fg);overflow-wrap:anywhere}
-      .opc-dsh .repo {display:grid;grid-template-columns:minmax(0,1fr) 110px 110px auto;gap:10px;align-items:end}
-      .opc-dsh .item {border-top:1px solid var(--line);padding-top:11px}
-      .opc-dsh .notice {padding:6px 10px;background:var(--soft);border-radius:8px;margin-bottom:8px;font-size:13px;max-height:20vh;overflow:auto}
-      .opc-dsh .bad {color:var(--dsw-alias-state-error-primary)}
-      .opc-dsh .good {color:var(--dsw-alias-state-success-primary)}
-      .opc-dsh progress {display:block;height:5px;margin:6px 0 0}
-      .opc-dsh .stats {display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:14px;border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
-      .opc-dsh .stats b {display:block;font-size:20px;font-weight:550;font-variant-numeric:tabular-nums}
-      .opc-dsh .stats div {padding-left:12px;border-left:1px solid var(--line)}
-      .opc-dsh .stats div:first-child {border:0;padding-left:0}
-      @container (max-width:680px) {
-        .opc-dsh main,.opc-dsh .inner {padding-inline:16px}
-        .opc-dsh .repo {grid-template-columns:1fr 1fr auto}
-        .opc-dsh .repo>label:first-child,.opc-dsh .filters>label:first-child {grid-column:1/-1}
-        .opc-dsh .group,.opc-dsh .slot label.slot {grid-template-columns:1fr}
-        .opc-dsh .stats,.opc-dsh .filters {grid-template-columns:repeat(2,minmax(0,1fr))}
-        .opc-dsh .stats div:nth-child(3) {border:0;padding-left:0}
-        .opc-dsh [role=tablist] {gap:12px;justify-content:space-between}
-        .opc-dsh .project {gap:6px;padding:12px 0 6px;flex-wrap:wrap}
-        .opc-dsh .summary {order:1;flex:1 1 100%}
-        .opc-dsh section {padding:16px 0;gap:10px}
-        .opc-dsh article,.opc-dsh .inset {padding:12px}
-      }
-      @container (max-width:420px) {
-        .opc-dsh .mark {display:none}
-        .opc-dsh h1 {font-size:16px}
-        .opc-dsh [role=tablist] {gap:4px}
-        .opc-dsh button[role=tab] {font-size:13px}
-        .opc-dsh button {padding:7px 9px}
-        .opc-dsh .project button {flex:none}
-        .opc-dsh .line,.opc-dsh .split {gap:6px}
-        .opc-dsh .repo {grid-template-columns:1fr 1fr}
-        .opc-dsh .repo>button {grid-column:1/-1}
-      }
+.opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
+.opc-dsh * {box-sizing:border-box;min-width:0}
+.opc-dsh .inner,.opc-dsh main {max-width:1112px;margin:0 auto;padding:0 32px}
+.opc-dsh main {padding-bottom:56px}
+.opc-dsh h1,.opc-dsh h2,.opc-dsh h3,.opc-dsh p {margin:0}
+.opc-dsh h1 {font-size:33px;line-height:1.25;letter-spacing:.5px;font-weight:700;max-width:56%;overflow-wrap:anywhere}
+.opc-dsh h2 {font-size:18px;font-weight:650;letter-spacing:.1px;display:flex;align-items:center;gap:9px;line-height:26px}
+.opc-dsh h2 .ico {width:20px;height:20px;color:var(--brand)}
+.opc-dsh h3 {font-size:16px;font-weight:600;line-height:1.55;overflow-wrap:anywhere}
+.opc-dsh .ico {width:17px;height:17px;flex:none;display:block}
+.opc-dsh small,.opc-dsh .muted {color:var(--sub);font-size:13px}
+.opc-dsh time {color:var(--sub);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.opc-dsh .row,.opc-dsh .line,.opc-dsh .split {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.opc-dsh .split {justify-content:space-between}
+.opc-dsh .end {justify-content:flex-end}
+.opc-dsh .space {flex:1 1 220px}
+.opc-dsh .grow {flex:1 1 0}
+.opc-dsh .muted {color:var(--sub)}
+.opc-dsh .bad {color:var(--error)}
+.opc-dsh .good {color:var(--good)}
+.opc-dsh .pill {border-radius:7px;padding:1px 7px;color:var(--sub);background:var(--soft2);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
+.opc-dsh .page-header {position:static;background:transparent;border:0;padding-top:24px}
+.opc-dsh .hero {position:relative;isolation:isolate;overflow:hidden;border:1px solid color-mix(in srgb,var(--brand) 20%,var(--line));background:linear-gradient(112deg,var(--bg) 2%,color-mix(in srgb,var(--brand) 4%,var(--bg)) 46%,color-mix(in srgb,var(--brand) 13%,var(--bg)));border-radius:20px;box-shadow:0 3px 10px color-mix(in srgb,var(--fg) 4%,transparent);padding:24px 30px;min-height:184px;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:13px}
+.opc-dsh .art {position:absolute;z-index:-1;right:40px;bottom:0;height:100%;width:auto;max-width:none;pointer-events:none;user-select:none}
+.opc-dsh .brand {display:flex;align-items:center;gap:10px;font-size:15px;font-weight:620;color:var(--sub)}
+.opc-dsh .brandmark {width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--bg);background:linear-gradient(145deg,color-mix(in srgb,var(--brand) 70%,var(--bg)),var(--brand));box-shadow:0 3px 7px color-mix(in srgb,var(--brand) 22%,transparent)}
+.opc-dsh .brandmark .ico {width:21px;height:21px}
+.opc-dsh .version {font-size:12px;font-weight:500;color:var(--sub);background:var(--tint);border-radius:6px;padding:1px 7px}
+.opc-dsh .preview {font-size:12px;font-weight:400;color:var(--sub);display:flex;align-items:center;gap:10px}
+.opc-dsh .preview:before {content:"";width:1px;height:13px;background:var(--line2)}
+.opc-dsh .hero-foot {display:flex;width:100%;align-items:center;justify-content:space-between;gap:16px}
+.opc-dsh .metrics {display:flex;align-items:center;flex-wrap:wrap}
+.opc-dsh .metric {display:flex;align-items:center;gap:7px;border:0;background:transparent;color:var(--sub);font-weight:450;padding:2px 0;font-size:14px;line-height:22px}
+.opc-dsh .metric strong {font-size:16px;font-weight:650;color:var(--fg)}
+.opc-dsh .metric .ico {color:var(--sub)}
+.opc-dsh .metric+.metric:before {content:"";width:1px;height:16px;background:var(--line);margin:0 12px 0 19px}
+.opc-dsh .metric.pending,.opc-dsh .metric.pending .ico {color:var(--brand)}
+.opc-dsh .hero-actions {display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.opc-dsh .hero .main {height:36px;padding:0 15px}
+.opc-dsh .hero .icon-button {width:36px;height:36px}
+.opc-dsh .notice-row {display:grid;gap:8px;margin-top:12px}
+.opc-dsh .notice {display:flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--soft);font-size:13px;color:var(--fg)}
+.opc-dsh .notice.bad {color:var(--error);border-color:color-mix(in srgb,var(--error) 35%,var(--line));background:color-mix(in srgb,var(--error) 8%,var(--bg))}
+.opc-dsh .notice progress {flex:1 1 80px}
+.opc-dsh .tabs {display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:4px 34px;border-bottom:1px solid var(--line);margin:9px 0 22px}
+.opc-dsh button[role=tab] {font-size:15px;height:54px;color:var(--sub);position:relative;padding:0 3px;gap:8px;font-weight:550;flex:none;border:0;border-radius:0;background:none}
+.opc-dsh button[role=tab]:hover {color:var(--brand);background:none}
+.opc-dsh button[role=tab][aria-selected=true] {color:var(--brand);font-weight:650}
+.opc-dsh button[role=tab][aria-selected=true]:after {content:"";position:absolute;bottom:-1px;left:0;right:0;border-radius:5px;background:var(--brand);height:3px}
+.opc-dsh button[role=tab] .ico {width:18px;height:18px}
+.opc-dsh .card {background:var(--bg);border:1px solid var(--line);border-radius:16px;box-shadow:0 2px 5px color-mix(in srgb,var(--fg) 4%,transparent),0 5px 16px color-mix(in srgb,var(--fg) 2%,transparent)}
+.opc-dsh .composer,.opc-dsh .panel {padding:21px 24px}
+.opc-dsh .composer {display:flex;flex-direction:column;gap:0}
+.opc-dsh .composer textarea {min-height:94px;resize:vertical;margin:14px 0;line-height:1.7;padding:12px 14px;font-size:15px;background:var(--soft);border-radius:11px}
+.opc-dsh .composer textarea:focus {background:var(--bg)}
+.opc-dsh .composer-foot {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.opc-dsh .counter {color:var(--sub);font-size:12px;margin-right:auto;font-variant-numeric:tabular-nums}
+.opc-dsh .last-session {border:0;background:transparent;color:var(--brand);padding:4px 0;font-size:13px;margin-right:auto}
+.opc-dsh .composer .main,.opc-dsh .composer .secondary {padding:0 18px;height:38px}
+.opc-dsh .section {margin-top:26px}
+.opc-dsh .section-head {display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 1px 14px}
+.opc-dsh .count {display:inline-flex;font-size:12px;line-height:21px;font-weight:600;font-variant-numeric:tabular-nums;background:var(--soft2);border-radius:7px;color:var(--sub);justify-content:center;min-width:23px;padding:0 6px}
+.opc-dsh .grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.opc-dsh .record {padding:18px 20px;display:flex;flex-direction:column;align-items:stretch;gap:12px;border-radius:14px;min-width:0;transition:border-color .2s,box-shadow .2s}
+.opc-dsh .record:hover {border-color:color-mix(in srgb,var(--brand) 30%,var(--line));box-shadow:0 3px 13px color-mix(in srgb,var(--fg) 8%,transparent)}
+.opc-dsh .record-top {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.opc-dsh .chip {display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:24px;padding:0 9px;border-radius:6px;color:var(--brand);background:var(--tint);font-weight:550}
+.opc-dsh .chip .ico {width:14px;height:14px}
+.opc-dsh .chip.purple {color:color-mix(in srgb,var(--brand) 72%,var(--fg));background:color-mix(in srgb,var(--brand) 12%,var(--bg))}
+.opc-dsh .chip.mint {color:var(--good);background:color-mix(in srgb,var(--good) 12%,var(--bg))}
+.opc-dsh .chip.orange {color:var(--warn);background:color-mix(in srgb,var(--warn) 13%,var(--bg))}
+.opc-dsh .record h3 {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.opc-dsh .record p {line-height:1.8;overflow-wrap:anywhere}
+.opc-dsh .review-record>p {color:var(--fg)}
+.opc-dsh .library-record {align-items:stretch}
+.opc-dsh .library-record .split:first-child {align-items:flex-start}
+.opc-dsh .library-record .stack {gap:8px}
+.opc-dsh .task-foot {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:auto;padding-top:2px}
+.opc-dsh .task-meta {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--sub)}
+.opc-dsh .status {display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.opc-dsh .status:before {content:"";width:7px;height:7px;border-radius:50%;background:var(--idle)}
+.opc-dsh .status.active {color:var(--good)}
+.opc-dsh .status.active:before {background:var(--good)}
+.opc-dsh .status.planned {color:var(--warn)}
+.opc-dsh .status.planned:before {background:var(--warn)}
+.opc-dsh .session-toggle {border:0;background:transparent;color:var(--sub);padding:2px 0;font-size:13px;gap:4px}
+.opc-dsh .session-toggle:hover {color:var(--brand);background:transparent}
+.opc-dsh .session-toggle .ico {width:14px;height:14px;transition:transform .16s}
+.opc-dsh .session-toggle.open .ico {transform:rotate(90deg)}
+.opc-dsh .record-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.opc-dsh .continue-new {border:1px solid transparent;background:transparent;color:var(--sub);font-size:13px;padding:6px 10px;border-radius:8px}
+.opc-dsh .continue-new:hover {color:var(--brand);background:var(--tint)}
+.opc-dsh .go {font-size:13px;color:var(--brand);border:1px solid transparent;background:var(--tint);padding:0 12px;height:32px;border-radius:8px;font-weight:600;gap:5px}
+.opc-dsh .go:hover {background:color-mix(in srgb,var(--brand) 16%,var(--bg));color:var(--brand)}
+.opc-dsh .go .ico {width:15px;height:15px}
+.opc-dsh .record .inset {margin-top:2px;padding:14px;background:var(--soft);border:1px solid var(--line);border-radius:11px;display:grid;gap:10px}
+.opc-dsh .record .inset .split {gap:8px}
+.opc-dsh .record .inset code {font-size:12px}
+.opc-dsh .review-foot {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:auto}
+.opc-dsh .review-foot .muted {font-size:12px}
+.opc-dsh .link-button {border:0;background:transparent;color:var(--brand);font-size:13px;padding:4px 6px;gap:5px;border-radius:7px}
+.opc-dsh .link-button:hover {background:var(--tint);color:var(--brand)}
+.opc-dsh .link-button .ico {width:15px;height:15px}
+.opc-dsh .empty {grid-column:1/-1;padding:26px;text-align:center;color:var(--sub);border-style:dashed}
+.opc-dsh .blocked-banner {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;padding:14px 18px}
+.opc-dsh .panel {display:flex;flex-direction:column;gap:15px;min-width:0}
+.opc-dsh .panel>p {color:var(--sub);font-size:13px;line-height:1.7}
+.opc-dsh .settings {display:grid;grid-template-columns:205px minmax(0,1fr);gap:20px;align-items:start}
+.opc-dsh .side {display:grid;gap:4px;padding:10px;position:sticky;top:16px}
+.opc-dsh .setting-link {justify-content:flex-start;border:0;background:transparent;border-radius:8px;padding:11px 12px;gap:10px;color:var(--sub);font-size:14px}
+.opc-dsh .setting-link:hover,.opc-dsh .setting-link.current {background:var(--tint);color:var(--brand)}
+.opc-dsh .setting-link.current {font-weight:600;box-shadow:inset 3px 0 0 var(--brand)}
+.opc-dsh .settings-body {display:grid;gap:16px;min-width:0}
+.opc-dsh label.field {display:grid;gap:6px;font-size:13px;color:var(--sub);min-width:0}
+.opc-dsh .stack {display:grid;gap:12px}
+.opc-dsh .inset {display:grid;gap:10px;padding:14px;background:var(--soft);border:1px solid var(--line);border-radius:11px}
+.opc-dsh .fields {display:flex;gap:12px;align-items:end;flex-wrap:wrap}
+.opc-dsh .fields label.field {flex:1 1 120px;font-size:13px;color:var(--sub);display:grid;gap:6px;min-width:0}
+.opc-dsh .fields label.long,.opc-dsh .fields label.space {flex:3 1 245px}
+.opc-dsh .setting-row {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:13px;border-top:1px solid var(--line)}
+.opc-dsh .setting-row strong {overflow-wrap:anywhere}
+.opc-dsh .setting-row small {display:block;margin-top:2px}
+.opc-dsh .switch-row {display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-top:13px;border-top:1px solid var(--line);cursor:pointer;font-size:14px;font-weight:500}
+.opc-dsh .switch-row .switch-copy {display:grid;gap:2px}
+.opc-dsh .switch-row small {display:block;font-weight:400}
+.opc-dsh input.toggle-input[type=checkbox] {-webkit-appearance:none;appearance:none;position:relative;flex:none;width:38px;height:22px;margin:0;border:0;border-radius:20px;background:var(--line2);cursor:pointer;transition:background .16s}
+.opc-dsh input.toggle-input[type=checkbox]:before {content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:var(--bg);box-shadow:0 1px 3px color-mix(in srgb,var(--fg) 18%,transparent);transition:transform .16s}
+.opc-dsh input.toggle-input[type=checkbox]:checked {background:var(--brand)}
+.opc-dsh input.toggle-input[type=checkbox]:checked:before {transform:translateX(16px)}
+.opc-dsh input.toggle-input[type=checkbox]:disabled {opacity:.45;cursor:not-allowed}
+.opc-dsh .daily-row {display:grid;gap:8px}
+.opc-dsh .repo-fields {display:grid;grid-template-columns:minmax(0,1fr) 130px 130px auto;gap:10px;align-items:end}
+.opc-dsh .repo-item {border-top:1px solid var(--line);padding-top:13px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.opc-dsh .repo-item strong {display:block;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.opc-dsh .repo-item .muted {margin-top:2px;font-size:12px}
+.opc-dsh .source-group {display:grid;gap:10px}
+.opc-dsh .source-group>.muted {font-size:13px;font-weight:600;color:var(--fg)}
+.opc-dsh .connector-fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.opc-dsh .connector-slot {display:grid;gap:6px;font-size:13px;color:var(--sub)}
+.opc-dsh .connector-slot select {width:100%}
+.opc-dsh .picked {font:12px/1.4 ui-monospace,monospace;color:var(--sub);overflow-wrap:anywhere}
+.opc-dsh pre {max-height:320px;overflow:auto;padding:14px;background:var(--soft);border:1px solid var(--line);border-radius:9px;margin:0;font:12px/1.7 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap}
+.opc-dsh code {font:12px/1.65 ui-monospace,monospace;overflow-wrap:anywhere}
+.opc-dsh .inline {white-space:pre-wrap;max-height:360px;overflow:auto}
+.opc-dsh .stats {display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:14px;border-radius:10px;background:var(--soft)}
+.opc-dsh .stats b {display:block;font-size:20px;font-weight:550;font-variant-numeric:tabular-nums}
+.opc-dsh .stats div {padding-left:12px;border-left:1px solid var(--line)}
+.opc-dsh .stats div:first-child {border:0;padding-left:0}
+.opc-dsh .filters {display:grid;grid-template-columns:1fr minmax(120px,20%) minmax(120px,20%);gap:10px;align-items:end}
+.opc-dsh .review-actions {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.opc-dsh .review-record .record-top {align-items:center}
+.opc-dsh .about {margin-top:16px}
+.opc-dsh input:not([type=checkbox]),.opc-dsh textarea,.opc-dsh select,.opc-dsh button {border:1px solid var(--line2);border-radius:9px;background:var(--bg);color:var(--fg);font:inherit;padding:7px 12px;line-height:20px}
+.opc-dsh button {display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;font-size:13px;font-weight:550;max-width:100%;white-space:normal;transition:background .16s,color .16s,border-color .16s,box-shadow .16s}
+.opc-dsh :where(button):not(:disabled):hover {background:var(--soft);color:var(--fg)}
+.opc-dsh button.main,.opc-dsh button.primary {background:var(--brand);color:var(--bg);border-color:var(--brand);box-shadow:0 2px 4px color-mix(in srgb,var(--brand) 22%,transparent)}
+.opc-dsh :where(button.main,button.primary):not(:disabled):hover {background:color-mix(in srgb,var(--brand) 88%,var(--fg));color:var(--bg);border-color:var(--brand)}
+.opc-dsh button.secondary {color:var(--brand);border-color:color-mix(in srgb,var(--brand) 24%,var(--line));background:var(--tint)}
+.opc-dsh :where(button.secondary):not(:disabled):hover {background:color-mix(in srgb,var(--brand) 13%,var(--bg));color:var(--brand)}
+.opc-dsh button.light {color:var(--sub);background:transparent;border-color:transparent;padding:5px 7px}
+.opc-dsh :where(button.light):not(:disabled):hover {color:var(--brand);background:var(--tint)}
+.opc-dsh button.icon-button {padding:0;width:36px;height:36px;flex:none}
+.opc-dsh button:disabled {cursor:not-allowed;opacity:.48}
+.opc-dsh :focus-visible {outline:2px solid var(--brand);outline-offset:2px}
+.opc-dsh input:not([type=checkbox]),.opc-dsh textarea,.opc-dsh select,.opc-dsh progress {width:100%;accent-color:var(--brand)}
+.opc-dsh input:not([type=checkbox]):focus,.opc-dsh textarea:focus,.opc-dsh select:focus {outline:0;border-color:color-mix(in srgb,var(--brand) 70%,var(--line));box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 12%,transparent)}
+.opc-dsh ::placeholder {color:var(--sub);opacity:.8}
+.opc-dsh textarea {resize:vertical;min-height:82px}
+.opc-dsh input[type=checkbox] {width:16px;height:16px;margin:0;flex:none;accent-color:var(--brand)}
+.opc-dsh progress {display:block;height:5px;margin:0}
+.opc-dsh .summary {display:none}
+@container (max-width:960px) {
+  .opc-dsh .grid {grid-template-columns:1fr}
+  .opc-dsh .hero {padding:22px 24px;min-height:174px}
+  .opc-dsh .art {height:81%;right:-26px;bottom:22%}
+  .opc-dsh .settings {grid-template-columns:1fr}
+  .opc-dsh .side {position:static;display:flex;flex-wrap:wrap;gap:4px;padding:8px}
+  .opc-dsh .setting-link {padding:7px 10px;font-size:13px}
+  .opc-dsh .record {padding:18px 20px}
+  .opc-dsh .metric+.metric:before {margin:0 8px 0 14px}
+  .opc-dsh .repo-fields {grid-template-columns:1fr 1fr auto}
+  .opc-dsh .repo-fields>label:first-child {grid-column:1/-1}
+  .opc-dsh .connector-fields {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container (max-width:740px) {
+  .opc-dsh .inner,.opc-dsh main {padding-inline:16px}
+  .opc-dsh .page-header {padding-top:16px}
+  .opc-dsh .art {height:125px;right:-44px;bottom:auto;top:0}
+  .opc-dsh .hero {padding:19px 20px;gap:12px}
+  .opc-dsh .hero-foot {flex-direction:column;align-items:flex-start;gap:14px}
+  .opc-dsh .hero-actions {align-self:flex-end}
+  .opc-dsh .metrics {margin-top:5px}
+  .opc-dsh .tabs {gap:clamp(10px,3.4cqw,34px);margin:4px 0 16px}
+  .opc-dsh button[role=tab] {font-size:14px;padding:0 2px;height:51px;gap:5px}
+  .opc-dsh button[role=tab] .ico {width:16px;height:16px}
+  .opc-dsh .panel,.opc-dsh .composer,.opc-dsh .record {padding:16px}
+  .opc-dsh .section {margin-top:21px}
+  .opc-dsh .section-head {margin-bottom:12px}
+  .opc-dsh .grid {gap:12px}
+  .opc-dsh .brand {gap:7px}
+  .opc-dsh .preview {gap:6px}
+  .opc-dsh h1 {font-size:28px}
+  .opc-dsh .composer textarea {margin:12px 0}
+  .opc-dsh .composer .main,.opc-dsh .composer .secondary {padding:0 14px}
+  .opc-dsh .counter {display:none}
+  .opc-dsh .side .ico {display:none}
+  .opc-dsh .setting-row {font-size:13px}
+  .opc-dsh .fields label.long,.opc-dsh .fields label.space {flex-basis:100%}
+  .opc-dsh .stats,.opc-dsh .filters {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .opc-dsh .stats div:nth-child(3) {border:0;padding-left:0}
+}
+@container (max-width:540px) {
+  .opc-dsh .art {height:108px;right:-52px;top:2px}
+  .opc-dsh .hero {padding:16px;gap:10px;border-radius:16px}
+  .opc-dsh .brand {font-size:13px}
+  .opc-dsh .brandmark {width:27px;height:27px}
+  .opc-dsh .brandmark .ico {width:18px;height:18px}
+  .opc-dsh .version {display:none}
+  .opc-dsh .preview {font-size:11px}
+  .opc-dsh h1 {font-size:26px}
+  .opc-dsh .metrics {width:100%;gap:0}
+  .opc-dsh .metric {font-size:12px;gap:4px}
+  .opc-dsh .metric .ico {width:15px;height:15px}
+  .opc-dsh .metric strong {font-size:14px}
+  .opc-dsh .metric+.metric:before {margin:0 6px 0 10px}
+  .opc-dsh .hero .main {height:32px;font-size:13px}
+  .opc-dsh .hero .icon-button {width:32px;height:32px}
+  .opc-dsh .tabs .ico {display:none}
+  .opc-dsh button[role=tab] {font-size:14px}
+  .opc-dsh button {font-size:14px}
+  .opc-dsh .task-foot {flex-wrap:wrap;gap:8px}
+  .opc-dsh .record-actions {margin-left:auto;gap:6px}
+  .opc-dsh .record h3 {font-size:15px}
+  .opc-dsh .go {padding:0 9px}
+  .opc-dsh .continue-new,.opc-dsh .task-meta {font-size:12px}
+  .opc-dsh .task-meta {gap:8px}
+  .opc-dsh .go .ico {display:none}
+  .opc-dsh h2 {font-size:17px}
+  .opc-dsh .composer textarea {font-size:14px;min-height:100px}
+  .opc-dsh .review-foot {flex-wrap:wrap}
+  .opc-dsh .connector-fields,.opc-dsh .filters {grid-template-columns:1fr}
+}
+@container (max-width:420px) {
+  .opc-dsh .inner,.opc-dsh main {padding-inline:12px}
+  .opc-dsh .art {height:min(94px,27cqw);right:-52px}
+  .opc-dsh .hero {padding:14px}
+  .opc-dsh .metric+.metric:before {margin:0 3px 0 7px}
+  .opc-dsh .metric .ico {display:none}
+  .opc-dsh .tabs {gap:4px 14px}
+  .opc-dsh button[role=tab] {font-size:13px;height:48px}
+  .opc-dsh .composer .main,.opc-dsh .composer .secondary {padding:0 11px}
+  .opc-dsh .record-actions {gap:3px}
+  .opc-dsh .continue-new {padding:5px 6px}
+  .opc-dsh .repo-fields {grid-template-columns:1fr 1fr}
+  .opc-dsh .repo-fields>button {grid-column:1/-1}
+  .opc-dsh .stats {grid-template-columns:1fr 1fr}
+}
     `
     function Icon({ size = 18 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinejoin: 'round', strokeLinecap: 'round', 'aria-hidden': true },
         h('rect', { x: 3, y: 5, width: 18, height: 15, rx: 3 }),
         h('path', { d: 'M8 5V3h8v2M7 10l3 2.5L7 15m6 0h4' }))
     }
+    // Isolate the illustration's gradients and <use> references from the host DOM.
+    const storefront = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`<svg viewBox="0 0 620 190" fill="none" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#cfdefe"/><stop offset="1" stop-color="#eaf1ff"/></linearGradient>
+ <linearGradient id="glass" x2=".4" y2="1"><stop stop-color="#8bb2ff"/><stop offset="1" stop-color="#d3e5ff"/></linearGradient>
+ <linearGradient id="sidewall" x2="1" y2=".5"><stop stop-color="#98baff"/><stop offset="1" stop-color="#c1d7ff"/></linearGradient>
+ <linearGradient id="awning" x2="0" y2="1"><stop stop-color="#789fff"/><stop offset="1" stop-color="#487cf6"/></linearGradient>
+ <linearGradient id="tree" x2="1" y2=".6"><stop stop-color="#c3d9ff"/><stop offset="1" stop-color="#89b0ff"/></linearGradient>
+ <pattern id="windows" width="10" height="11" patternUnits="userSpaceOnUse"><rect x="2" y="2" width="4" height="6" rx="1" fill="#fff" opacity=".7"/></pattern>
+ <pattern id="dots" width="15" height="15" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".85" fill="#97b5f7"/></pattern>
+ <g id="tower"><rect width="36" height="112" rx="3" fill="url(#sky)"/><path d="M5 6h26v99H5z" fill="url(#windows)"/></g>
+ <g id="poplar"><ellipse cy="1" rx="12" ry="3" fill="#a2bdfc" opacity=".5"/><path d="M0-7C-22-7-9-57 0-57s22 50 0 50" fill="url(#tree)"/><path d="M0 0v-34m0 15 6-8m-6 14-6-6" stroke="#6996f1" stroke-width="1.5" stroke-linecap="round"/></g>
+</defs>
+<path d="M87 149Q188 97 258 127T475 103T630 94V190H87Z" fill="#dce8ff" opacity=".55"/>
+<path d="M60 135h558M93 152h527M154 173h466M261 118l-161 72m212-69-85 69m152-69 66 69m-9-69 162 69" stroke="#c8d9fc" opacity=".55"/>
+<path d="M92 19h121v75H92zM505 0h106v73H505z" fill="url(#dots)" opacity=".5"/>
+<g opacity=".7"><use href="#tower" transform="translate(121 104) scale(.68 .35)"/><use href="#tower" transform="translate(152 77) scale(.86 .62)"/><use href="#tower" transform="translate(188 92) scale(1 .48)"/><use href="#tower" transform="translate(215 56) scale(.95 .8)"/><use href="#tower" transform="translate(240 86) scale(1 .53)"/><use href="#tower" transform="translate(431 76) scale(1 .65)"/><use href="#tower" transform="translate(473 53) scale(1.2 .91)"/><use href="#tower" transform="translate(522 87) scale(1.1 .68)"/><use href="#tower" transform="translate(551 69) scale(.8 .79)"/><use href="#tower" transform="translate(588 101) scale(1.2 .48)"/></g>
+<g fill="white" opacity=".9"><path d="M117 72q0-10 12-10c3-19 31-22 36-2q12-3 15 12Z"/><path d="M432 40q0-8 10-8c4-16 25-15 29-1q12-1 13 9Z"/><path d="M540 59q2-7 10-7 10-23 24 0 9 0 9 7Z"/></g>
+<g stroke="#91aff6" stroke-width="2" stroke-linecap="round"><path d="M196 43v10m-5-5h10m247 8v8m-4-4h8M104 94v6m-3-3h6"/><circle cx="258" cy="28" r="2" stroke-width="1.5"/><circle cx="534" cy="32" r="2.5" stroke-width="1.5"/></g>
+<ellipse cx="334" cy="160" rx="157" ry="14" fill="#a6c3fe" opacity=".25"/><use href="#poplar" transform="translate(222 150) scale(.9)"/><use href="#poplar" transform="translate(243 148) scale(1.33)"/><use href="#poplar" transform="translate(441 147) scale(1.2)"/><use href="#poplar" transform="translate(459 144) scale(.78)"/>
+<g stroke-linejoin="round"><path d="m241 150 28-12h159l-26 16H241z" fill="white"/><path d="M241 150h161v6H241z" fill="#a1bffd"/><path d="m402 150 26-12v6l-26 12z" fill="#719dfc"/>
+<path d="M258 51h133v99H258z" fill="#f9fbff"/><path d="m391 51 24-13v100l-24 12z" fill="url(#sidewall)"/><path d="M253 49h141v12H253z" fill="#b8d1ff"/><path d="m253 49 24-12h141l-24 12z" fill="white"/><path d="m394 49 24-12v12l-24 12z" fill="#769ef1"/>
+<path d="M267 90h79v50h-79zM353 90h29v60h-29z" fill="url(#glass)" stroke="#82a9f8" stroke-width="2"/><path d="m270 129 30-30h11l-39 39h-2zm30 9 39-39h6v4l-35 35zm55-17 24-24v11l-24 24z" fill="white" opacity=".44"/>
+<path d="M306 96v44m61-47v57" stroke="#f5f8ff" stroke-width="3"/><path d="M371 122v7" stroke="#6996ef" stroke-width="2" stroke-linecap="round"/><path d="m397 91 12-6v40l-12 6z" fill="#7ea9f8"/><path d="m400 96 7-4v31l-7 4z" fill="url(#glass)"/>
+<path d="M248 82h145v9q-7 13-16 3-8 10-16 0-8 10-16 0-8 10-16 0-8 10-16 0-8 10-16 0-8 10-16 0-8 10-16 0-10 10-17-2z" fill="#7394df" opacity=".22"/>
+<path d="M246 81 255 60h137l-2 21Z" fill="#fff"/><path d="M246 81 255 60h15l-8 21zm32 0 7-21h15l-6 21zm32 0 5-21h16l-5 21zm32 0 4-21h15l-3 21zm32 0 2-21h16l-2 21z" fill="url(#awning)"/>
+<path d="M246 81h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0z" fill="#3569df"/>
+<path d="M262 81h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0zm32 0h16v6a8 8 0 0 1-16 0z" fill="#f7fbff"/><path d="m390 81 2-21 6 17-8 10z" fill="#295bc8"/>
+<circle cx="324" cy="39" r="24" fill="#9abafe"/><circle cx="322" cy="38" r="23" fill="white"/><circle cx="322" cy="38" r="19" fill="url(#awning)"/><path d="M313 34h18l1 12h-20z" fill="white"/><path d="M318 35v-3a4 4 0 0 1 8 0v3" stroke="white" stroke-width="2"/><path d="M318 38q4 6 8 0" stroke="#608bfa" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M263 138h83v5h-83z" fill="#b6d0ff"/><path d="M350 148h35v4h-35zM346 153h43v4h-43z" fill="#d3e3ff"/>
+<g transform="translate(210 130)"><path d="m0 6 13-6h29L30 6" fill="#fff"/><path d="M0 6h30v23H0z" fill="#a1befd"/><path d="m30 6 12-6v23l-12 6z" fill="#739cf5"/><path d="M11 6 23 0h8L19 6v9l-4-2-4 2z" fill="#dfeaff"/></g>
+<g transform="translate(389 119)"><path d="M4 8h35l4 37H0z" fill="url(#awning)"/><path d="m39 8 7-3 6 34-9 6z" fill="#386ee1"/><path d="M12 13V7a9 9 0 0 1 18 0v6" stroke="#3164d8" stroke-width="3" stroke-linecap="round"/><path d="M14 23q7 12 15 0" stroke="white" stroke-width="3" stroke-linecap="round"/></g></g>
+</svg>`)
+    const glyphs = {
+      terminal: h('path', { d: 'm5 6 6 6-6 6m8 0h6' }),
+      repo: h('path', { d: 'M5 19V5a2 2 0 0 1 2-2h12v14H7a2 2 0 1 0 0 4h12m-1-4v4M9 3v7l2.5-2 2.5 2V3' }),
+      plug: h('path', { d: 'm14 4 3 3m0 3 4-4m-9 1 4-4m-6 2 9 9m-7-7-5 5a3.6 3.6 0 0 0 5 5l5-5m-9 4-5 5' }),
+      clock: [h('circle', { cx: '12', cy: '12', r: '9' }), h('path', { d: 'M12 7v5l3.5 2' })],
+      swap: h('path', { d: 'M3 7h17l-4-4m5 14H4l4 4' }),
+      refresh: h('path', { d: 'M20 10a8.3 8.3 0 0 0-14-4L3.5 9M3.5 4v5H9m-5 5a8.3 8.3 0 0 0 14 4l2.5-3m0 5v-5H15' }),
+      home: [h('rect', { x: '3', y: '3', width: '7', height: '7', rx: '1.5' }), h('rect', { x: '14', y: '3', width: '7', height: '7', rx: '1.5' }), h('rect', { x: '3', y: '14', width: '7', height: '7', rx: '1.5' }), h('rect', { x: '14', y: '14', width: '7', height: '7', rx: '1.5' })],
+      library: h('path', { d: 'M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14' }),
+      reviews: h('path', { d: 'M3 3v16a2 2 0 0 0 2 2h16M7 15l5-5 3 3 6-7m-5 0h5v5' }),
+      settings: [h('path', { d: 'm10 2-.6 2.3-2 .9-2.1-1.1-2.4 4 1.8 1.7v4.3l-1.8 1.8 2.4 4 2.1-1.1 2 .9.6 2.3h4l.6-2.3 2-.9 2.1 1.1 2.4-4-1.8-1.8V9.8l1.8-1.7-2.4-4-2.1 1.1-2-.9L14 2z' }), h('circle', { cx: '12', cy: '12', r: '3.3' })],
+      edit: h('path', { d: 'M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M9 15l1-4 9-9 3 3-9 9z' }),
+      search: [h('circle', { cx: '10.5', cy: '10.5', r: '7.5' }), h('path', { d: 'm16 16 5 5' })],
+      layers: h('path', { d: 'm2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5' }),
+      history: h('path', { d: 'M3 4v5h5M3.5 9a9 9 0 1 1 1.8 9M12 7v5l3 2' }),
+      arrow: h('path', { d: 'M4 12h16m-6-6 6 6-6 6' }),
+      right: h('path', { d: 'm9 6 6 6-6 6' }),
+      file: h('path', { d: 'M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10l-7-7v7h7M8 14h8m-8 3h5' }),
+      folder: h('path', { d: 'M2 18V6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z' }),
+    }
+    const icon = (name, size = 17) => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.8, strokeLinejoin: 'round', strokeLinecap: 'round', 'aria-hidden': true }, ...(Array.isArray(glyphs[name]) ? glyphs[name] : [glyphs[name]]))
     const row = (...nodes) => h('div', { className: 'line' }, ...nodes)
     const split = (...nodes) => h('div', { className: 'split' }, ...nodes)
     const muted = text => h('p', { className: 'muted' }, text)
@@ -201,19 +426,27 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       }
       const resume = t('新会话继续', 'Continue in a new session')
       const linkLabel = t('关联已有会话', 'Link existing session')
-      return h('article', null,
-        split(row(pill(labels(t, task.kind)), strong(task.title)), muted(date(task.updatedAt))),
-        split(muted(`${task.status} · ${sessionIds.length} ${t('个会话', 'sessions')}`),
-          row(btn(mode === 'details' ? t('收起', 'Hide') : t('会话与复盘', 'Sessions & reviews'), toggle('details'), false, 'light'),
-            btn(resume, toggle('continue'), blocked), btn(t('继续', 'Continue'), () => open(latest(task)), blocked || !latest(task), true))),
-        mode === 'continue' && inset(
+      const statusClass = task.status === '进行中' ? 'active' : /已记录/.test(task.status) ? 'planned' : ''
+      return h('article', { className: 'card record task-record' },
+        h('div', { className: 'record-top' }, h('span', { className: `chip ${task.kind === '分析' ? '' : 'purple'}` },
+          icon(task.kind === '分析' ? 'search' : 'layers', 14), labels(t, task.kind)), h('time', null, date(task.updatedAt))),
+        h('h3', { title: task.title }, task.title),
+        h('div', { className: 'task-foot' },
+          h('div', { className: 'task-meta' },
+            h('span', { className: `status ${statusClass}` }, task.status),
+            h('button', { type: 'button', className: `session-toggle ${mode === 'details' ? 'open' : ''}`, onClick: toggle('details'), 'aria-expanded': mode === 'details' },
+              `${sessionIds.length} ${t('个会话', 'sessions')}`, icon('right', 14))),
+          h('div', { className: 'record-actions' },
+            h('button', { type: 'button', className: 'continue-new', onClick: toggle('continue'), disabled: blocked || !!busy, 'aria-expanded': mode === 'continue' }, resume),
+            btn(t('继续', 'Continue'), () => open(latest(task)), blocked || !latest(task), true))),
+        mode === 'continue' && h('div', { className: 'inset' },
           muted(t('将携带任务摘要开启新会话，原会话仍会保留。', 'Start a new session with a task summary. Previous sessions are kept.')),
           h('textarea', { value: input, maxLength: 30000, rows: 2, disabled: blocked || !!busy, onChange: e => setInput(e.target.value),
             'aria-label': resume, placeholder: t('补充下一步要求（可选）', 'Next steps (optional)') }),
           row(btn(t('创建并继续','Create and continue'), () => run(resume, 'continueTask', { id, input: input.trim() }, out => {
             created(out); setInput(''); setMode('')
           }), blocked, true), btn(t('取消', 'Cancel'), toggle('continue')))),
-        mode === 'details' && inset(
+        mode === 'details' && h('div', { className: 'inset' },
           task.folder && h('code', null, task.folder),
           task.archives?.length ? muted(task.archives.join(' · ')) : null,
           strong(t('关联会话', 'Linked sessions')),
@@ -247,7 +480,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           invalidate(); setEdit(null); ui.notify(t('知识已更新', 'Knowledge updated'))
         })
       }, blocked || (type === 'edit' && (!edit?.text.trim() || edit.text === edit.original || edit.original !== body)), type === 'edit')
-      return h('article', null,
+      return h('article', { className: 'card record library-record' },
         split(row(pill(labels(t, item.type)), strong(item.title)), btn(show ? t('收起','Hide') : t('详情','Details'), () => setShow(!show), false, 'light')),
         muted(`${labels(t, item.status)} · ${t('命中','Hits')} ${item.hits || 0}`),
         show && h('div', { className: 'stack' }, h('code', null, id),
@@ -280,7 +513,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const dropdown = (key, label, all) => select(label, filters[key], [['', all],
         ...Array.from(new Set([...entries.map(item => item[key]), filters[key]].filter(Boolean)), val => [val, labels(t, val)])], change(key))
       return h(React.Fragment, null,
-        section(split(title(t('知识库','Knowledge')), row(
+        h('section', { className: 'card panel' }, split(title(t('知识库','Knowledge')), row(
           btn(t('立即整理', 'Consolidate'), () => run(t('整理知识', 'Consolidate'), 'consolidateNow', undefined, out => {
             setIndex(null); ui.notify(out?.message || t('已整理', 'Consolidated'))
           }), blocked),
@@ -291,7 +524,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           muted(t('立即整理只维护本地知识与索引，不调用模型。','Local consolidation updates knowledge and the index without model calls.')),
           snap.lastEvolution && muted(date(snap.lastEvolution.at) + ' · ' + snap.lastEvolution.message),
           index !== null && h('pre', { tabIndex: 0 }, index)),
-        section(h('div', { className: 'filters' }, field(t('搜索','Search'), filters.query, change('query'), t('标题、正文、证据或编号','Title, content, evidence or ID')),
+        h('section', { className: 'card panel' }, h('div', { className: 'filters' }, field(t('搜索','Search'), filters.query, change('query'), t('标题、正文、证据或编号','Title, content, evidence or ID')),
           dropdown('type', t('类型','Type'), t('所有类型','All types')), dropdown('status', t('状态','Status'), t('所有状态','All states'))),
           muted(results.length ? t(`共 ${results.length} 条`, `${results.length} entries`) : entries.length ? t('没有匹配内容，请更换筛选条件。','No matches. Try another filter.') : t('暂无项目知识。完成任务后，可在「复盘进化」提取经验。','No knowledge yet. Open Reviews after completing a task.')),
           ...results.slice(0, count).map(item => h(LibraryCard, { key: item.id, item, ui, invalidate: () => setIndex(null) })),
@@ -299,7 +532,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     }
 
     function ModelSettings({ ui, snap, draft, setDraft }) {
-      const { root, btn, t, toggle, run, blocked, busy } = ui
+      const { root, btn, t, run, blocked, busy } = ui
       const [models, setModels] = useState(null)
       const [error, setError] = useState('')
       const [attempt, setAttempt] = useState(0)
@@ -323,45 +556,55 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const save = t('保存复盘设置','Save review settings')
       const warning = t('复盘会将过滤后的会话、归档摘要及相关知识和反馈发给所选模型提供商，按模型计费。过滤不能保证移除所有敏感信息；失败或取消也可能占用额度。',
         'Filtered session and archive summaries, related knowledge and feedback go to the selected provider and may incur charges. Sensitive content may remain. Failed or cancelled calls can count toward the limit.')
-      return section(split(title(t('复盘模型与定时整理','Review model & schedule')),
-        btn(t('刷新模型','Reload models'), () => setAttempt(attempt + 1), !models && !error, 'light')),
-        muted(warning),
-        h('div', { className: 'line end' }, h('div', { className: 'space' },
-          select(t('DSH 模型','DSH model'), settings.model ? String(selected) : '', options, value => {
-            if (value === '') change({ provider: '', model: '', auto: false, incremental: false })
-            else if (routes[value]) change({ provider: routes[value].provider, model: routes[value].model })
-          }, disabled)),
-          h('label', { className: 'field' }, t('每日调用上限（1–100）','Daily call limit (1–100)'),
+      const switchRow = (label, checked, onChange, disabled) => h('label', { className: 'switch-row' },
+        h('span', { className: 'switch-copy' }, label),
+        h('input', { type: 'checkbox', role: 'switch', className: 'toggle-input', 'aria-checked': !!checked, checked: !!checked, disabled: !!disabled, onChange: e => onChange(e.target.checked) }))
+      return h('section', { className: 'card panel', id: 'opc-setting-model' },
+        h('div', { className: 'split' },
+          h('h2', null, icon('clock', 20), t('复盘模型和定时', 'Review model & schedule')),
+          btn(t('刷新模型','Reload models'), () => setAttempt(attempt + 1), !models && !error, 'light')),
+        h('p', null, warning),
+        h('div', { className: 'fields' },
+          h('label', { className: 'field long' }, t('DSH 模型', 'DSH model'),
+            h('select', { value: settings.model ? String(selected) : '', disabled, onChange: e => {
+              const value = e.target.value
+              if (value === '') change({ provider: '', model: '', auto: false, incremental: false })
+              else if (routes[value]) change({ provider: routes[value].provider, model: routes[value].model })
+            } }, ...options.map(([key, label]) => h('option', { key, value: key }, label)))),
+          h('label', { className: 'field' }, t('每日调用上限（1–100）', 'Daily call limit (1–100)'),
             h('input', { type: 'number', min: 1, max: 100, step: 1, disabled, value: settings.limit, onChange: e => change({ limit: e.target.value }) }))),
-        error ? h('p', { className: 'bad', role: 'alert' }, error) : !models ? muted(t('正在读取 DSH 模型…','Loading DSH models…')) :
-          !models.length ? muted(t('没有可用模型，请先在 DSH 配置模型。','No models found. Configure a model in DSH first.')) :
-            settings.model && selected < 0 && muted(t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),
+        error ? h('p', { className: 'bad', role: 'alert' }, error) : !models ? h('p', { className: 'muted' }, t('正在读取 DSH 模型…','Loading DSH models…')) :
+          !models.length ? h('p', { className: 'muted' }, t('没有可用模型，请先在 DSH 配置模型。','No models found. Configure a model in DSH first.')) :
+            settings.model && selected < 0 && h('p', { className: 'muted' }, t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),
         !args && h('p', { className: 'bad' }, t('请输入 1 到 100 的整数。','Enter an integer between 1 and 100.')),
-        row(toggle(t('自动增量复盘','Automatic incremental reviews'), settings.incremental, incremental => change({ incremental }), '', disabled || !settings.model),
-          toggle(t('自动应用低风险建议','Auto-apply low-risk suggestions'), settings.auto, auto => change({ auto }), '', disabled || !settings.model)),
-        row(btn(save, () => {
-          if (args.model && !window.confirm(`${args.provider} / ${args.model}\n${warning}\n${snap.daily ? t('每日深度复盘已启用。','Daily deep reviews are on.') : ''}\n${save}？`)) return
-          run(save, 'saveReviewSettings', reviewArgs(snap, 'saveReviewSettings', args), () => { ui.notify(t('复盘设置已保存','Review settings saved')); setDraft(null) })
-        }, disabled || !draft || !args || (!!settings.model && selected < 0), true),
-        draft && btn(t('放弃更改','Discard'), () => setDraft(null))),
-        inset(toggle(t('每日整理 · 北京时间 02:00','Daily consolidation · 02:00 Asia/Shanghai'), snap.daily, checked => {
-          if (checked && current.model && !window.confirm(t('每日整理会同时调用已保存的模型进行深度复盘，是否启用？','Also run deep reviews with the saved model every day?'))) return
-          run(t('设置每日整理','Schedule daily consolidation'), 'setDaily', reviewArgs(snap, 'setDaily', checked))
-        }), muted(t('立即保存。未选模型时仅本地整理；选定模型后每日深度复盘失败会在当天约 30 分钟后补跑一次，仍受调用上限约束。主动取消不补跑。', 'Saved immediately. Local only without a model. A failed daily deep review may retry once after 30 minutes on the same day, within the call limit. No retry after cancellation.'))))
+        switchRow(t('自动增量复盘', 'Automatic incremental reviews'), settings.incremental, incremental => change({ incremental }), disabled || !settings.model),
+        switchRow(t('自动应用低风险建议', 'Auto-apply low-risk suggestions'), settings.auto, auto => change({ auto }), disabled || !settings.model),
+        h('div', { className: 'end' },
+          draft && btn(t('放弃更改', 'Discard'), () => setDraft(null)),
+          btn(save, () => {
+            if (args.model && !window.confirm(`${args.provider} / ${args.model}\n${warning}\n${snap.daily ? t('每日深度复盘已启用。','Daily deep reviews are on.') : ''}\n${save}？`)) return
+            run(save, 'saveReviewSettings', reviewArgs(snap, 'saveReviewSettings', args), () => { ui.notify(t('复盘设置已保存','Review settings saved')); setDraft(null) })
+          }, disabled || !draft || !args || (!!settings.model && selected < 0), true)),
+        h('div', { className: 'daily-row' },
+          switchRow(t('每日整理 · 北京时间 02:00', 'Daily consolidation · 02:00 Asia/Shanghai'), snap.daily, checked => {
+            if (checked && current.model && !window.confirm(t('每日整理会同时调用已保存的模型进行深度复盘，是否启用？','Also run deep reviews with the saved model every day?'))) return
+            run(t('设置每日整理','Schedule daily consolidation'), 'setDaily', reviewArgs(snap, 'setDaily', checked))
+          }, disabled),
+          h('p', { className: 'muted' }, t('立即保存。未选模型时仅本地整理；选定模型后每日深度复盘失败会在当天约 30 分钟后补跑一次，仍受调用上限约束。主动取消不补跑。', 'Saved immediately. Local only without a model. A failed daily deep review may retry once after 30 minutes on the same day, within the call limit. No retry after cancellation.'))))
     }
 
     function About({ snap, t }) {
       const { plugin, schema } = snap
-      if (!plugin || !schema) return section(title(t('关于插件','About')), muted(t('请重启 DSH 加载版本信息。','Restart DSH to load version information.')))
+      if (!plugin || !schema) return h('section', { className: 'card panel' }, title(t('关于插件','About')), muted(t('请重启 DSH 加载版本信息。','Restart DSH to load version information.')))
       const format = n => n === null ? '—' : n === 0 ? t('旧版（兼容）','Legacy (compatible)') : `v${n}`
-      return section(split(title(t('关于插件','About')), pill(`v${plugin.version}`)),
+      return h('section', { className: 'card panel' }, split(title(t('关于插件','About')), pill(`v${plugin.version}`)),
         muted(`${plugin.name} · ${t('兼容 DSH','Requires DSH')} ${plugin.dshRange}`),
         row(muted(`${t('配置格式','Config format')} ${format(schema.config)}`),
           muted(`${t('工作空间格式','Workspace format')} ${format(schema.workspace)}`),
           muted(`${t('支持的复盘记录格式','Supported review format')} v${schema.supported.reviews}`)),
         (schema.config === 0 || schema.workspace === 0) && muted(t('旧数据可继续读取。首次保存旧配置前会保留备份；首次初始化工作空间时只补充格式标记，不重写原有案例。','Legacy data remains readable. Old settings are backed up before saving. Workspace registration preserves existing cases.')),
         h('details', null, h('summary', { style: { cursor: 'pointer' } }, t('更新日志','Release notes')),
-          ...plugin.releases.map(r => h('article', { key: r.version },
+          ...plugin.releases.map(r => h('article', { key: r.version, className: 'stack' },
             split(strong(`v${r.version}`), r.date && muted(r.date)),
             h('ul', null, ...r.items.map((item, i) => h('li', { key: i }, item)))))))
     }
@@ -375,13 +618,19 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         run(label, 'reviewAction', { reviewId, action, ...(id ? { id } : {}) })
       }, blocked || running, action === 'apply')
       const taskName = id => tasks.find(task => task.id === id)?.title || id
-      return h('article', null,
-        split(row(pill(review.deep ? t('深度','Deep') : t('增量','Incremental')), muted(date(review.at))),
-          toggle && btn(show ? t('收起','Hide') : t(`查看详情 · ${changes.length} 条建议`, `Details · ${changes.length} suggestions`), toggle, false, 'light')),
+      const pendingCount = changes.filter(c => c.status === 'pending').length
+      const deep = !!review.deep
+      return h('article', { className: 'card record review-record' },
+        h('div', { className: 'record-top' }, h('span', { className: `chip ${deep ? 'orange' : 'mint'}` },
+          icon(deep ? 'layers' : 'reviews', 14), deep ? t('深度复盘', 'Deep review') : t('增量复盘', 'Incremental review')), h('time', null, date(review.at))),
         h('p', null, review.summary),
-        muted(`${taskIds.length} ${t('个任务','tasks')} · ${review.sessionCount || 0} ${t('个会话','sessions')} · ${t('输入','Input')} ${usage.inputTokens ?? '—'} / ${t('输出','Output')} ${usage.outputTokens ?? '—'} Token`),
-        show && h('div', { className: 'stack' },
+        h('div', { className: 'review-foot' },
+          h('span', { className: 'muted' }, `${taskIds.length} ${t('个任务', 'tasks')} · ${pendingCount ? t(`${pendingCount} 条建议待确认`, `${pendingCount} pending`) : t('无待确认建议', 'No pending suggestions')}`),
+          toggle && h('button', { type: 'button', className: 'link-button', onClick: toggle, 'aria-expanded': !!show },
+            show ? t('收起详情', 'Hide details') : t(`查看复盘 · ${changes.length} 条建议`, `View review · ${changes.length} suggestions`), icon(show ? 'right' : 'arrow', 15))),
+        show && h('div', { className: 'inset' },
           muted(`${t('复盘编号','Review ID')} ${reviewId} · ${t('生成版本','Created with')} ${review.pluginVersion ? `v${review.pluginVersion}` : t('未记录','Not recorded')}`),
+          muted(`${taskIds.length} ${t('个任务','tasks')} · ${review.sessionCount || 0} ${t('个会话','sessions')} · ${t('输入','Input')} ${usage.inputTokens ?? '—'} / ${t('输出','Output')} ${usage.outputTokens ?? '—'} Token`),
           taskIds.length > 0 && muted(taskIds.map(taskName).join(' · ')),
           !changes.length && muted(t('本次没有新建议。','No new suggestions.')),
           ...changes.map(c => h('div', { key: c.id, className: 'inset' },
@@ -419,12 +668,21 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const [cancelling, setCancelling] = useState(false)
         const [count, setCount] = useState(6)
         const [session, setSession] = useState('')
+        const settingRefs = useRef({})
+        const [activeSetting, setActiveSetting] = useState('workspace')
         const viewport = useRef(null)
         const lock = useRef(false)
         const alive = useRef(true)
         const root = snap?.workspace || ''
         const changed = path.trim() !== root
         const blocked = !snap?.configured || changed
+        const pendingSetting = useRef('')
+        const [settingTick, setSettingTick] = useState(0)
+        const scrollToSection = id => {
+          pendingSetting.current = id
+          setActiveSetting(id)
+          setSettingTick(tick => tick + 1)
+        }
         const { job = {}, history = [], settings = {} } = snap?.evolution || {}
         const tasks = snap?.tasks || []
         const tabs = [['home', t('工作台','Workbench')], ['library', t('知识库','Knowledge')], ['reviews', t('复盘进化','Reviews')], ['settings', t('项目设置','Project settings')]]
@@ -463,6 +721,28 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         useEffect(() => {
           if (tab === 'reviews') run(t('刷新复盘记录','Refreshing reviews'), 'snapshot')
         }, [tab])
+        useEffect(() => {
+          if (tab !== 'settings' || !snap) return
+          const frame = viewport.current
+          if (!frame) return
+          const target = pendingSetting.current
+          if (target) {
+            const node = settingRefs.current[target]
+            if (node) {
+              frame.scrollTo({ top: Math.max(0, node.getBoundingClientRect().top - frame.getBoundingClientRect().top + frame.scrollTop - 20), behavior: 'smooth' })
+              pendingSetting.current = ''
+            }
+          }
+          const ctrl = new AbortController()
+          frame.addEventListener('scroll', () => {
+            let current = 'workspace'
+            for (const [id, node] of Object.entries(settingRefs.current)) {
+              if (node && node.getBoundingClientRect().top - frame.getBoundingClientRect().top <= 42) current = id
+            }
+            setActiveSetting(current)
+          }, { passive: true, signal: ctrl.signal })
+          return () => ctrl.abort()
+        }, [tab, root, settingTick, !!snap])
         useEffect(() => {
           if (!job.running) return
           return watchReview(root, next => {
@@ -503,38 +783,55 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             if (alive.current) notify(`${completed ? t('操作已提交，刷新失败，请刷新核对：', 'Submitted. Refresh to verify: ') : ''}${err.message}`, true)
           } finally { lock.current = false; if (alive.current) setBusy('') }
         }
-        const refreshBtn = btn(t('刷新', 'Refresh'), () => run(t('刷新', 'Refresh'), 'snapshot'), false, 'light')
-        const status = busy || notice ? h('div', { className: 'notice ' + (!busy && notice?.error ? 'bad' : ''), role: !busy && notice?.error ? 'alert' : 'status' },
-          busy ? `${busy}…` : split(h('span', { className: 'grow' }, notice.text), snap && btn(t('关闭','Dismiss'), () => setNotice(null), false, 'light')),
-          busy && h('progress', { 'aria-label': busy })) : null
         const project = root.split(/[\\/]/).filter(Boolean).at(-1) || root || t('产研工作台', 'OPC workbench')
         const pending = history.reduce((sum, r) => sum + r.changes.filter(c => c.status === 'pending').length, 0)
-        const summary = snap && h('div', { className: 'summary' },
-          h('span', null, t('仓库 ','Repos '), h('b', null, snap.repos.length)),
-          h('span', null, t('连接器 ','Connectors '), h('b', null, new Set(Object.values(snap.connectors || {}).filter(Boolean)).size)),
-          h('span', { className: job.error ? 'bad' : job.running ? 'good' : '', title: job.error || job.stage },
-            job.running ? t('复盘中','Reviewing') : job.error ? t('复盘失败','Review failed') : pending ? t(`${pending} 条待确认`, `${pending} pending`) :
-              !settings.model ? t('模型复盘未启用','Model off') : t('复盘空闲','Review idle')))
-        const navigation = h('div', { role: 'tablist', 'aria-label': t('项目导航','Project navigation') },
+        const status = busy || notice ? h('div', { className: 'notice ' + (!busy && notice?.error ? 'bad' : ''), role: !busy && notice?.error ? 'alert' : 'status' },
+          busy ? h('span', null, `${busy}…`) : h('span', { className: 'grow' }, notice.text),
+          snap && !busy && btn(t('关闭', 'Dismiss'), () => setNotice(null), false, 'light'),
+          busy && h('progress', { 'aria-label': busy })) : null
+        const summary = snap && h('div', { className: 'metrics', 'aria-label': t('项目概览', 'Project overview') },
+          h('button', { type: 'button', className: 'metric', onClick: () => { go('settings'); scrollToSection('repos') }, title: t('查看代码仓库', 'View repositories') },
+            icon('repo', 17), t('代码仓库', 'Repositories'), h('strong', null, snap.repos.length)),
+          h('button', { type: 'button', className: 'metric', onClick: () => { go('settings'); scrollToSection('connectors') }, title: t('查看连接器规则', 'View connector guidance') },
+            icon('plug', 17), t('连接器', 'Connectors'), h('strong', null, new Set(Object.values(snap.connectors || {}).filter(Boolean)).size)),
+          h('button', { type: 'button', className: `metric ${job.error ? 'bad' : pending ? 'pending' : ''}`, onClick: () => viewReview(''), title: job.error || job.stage,
+            role: job.running || job.error ? 'status' : undefined },
+            icon('clock', 17), job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条待确认`, `${pending} pending`) :
+              !settings.model ? t('模型复盘未启用', 'Model off') : t('复盘空闲', 'Review idle')))
+        const tabIcon = { home: 'home', library: 'library', reviews: 'reviews', settings: 'settings' }
+        const settingsNav = (active, goSection) => h('nav', { className: 'side card', 'aria-label': t('项目设置目录', 'Project settings sections') },
+          ...[['workspace', 'folder', t('工作空间', 'Workspace')], ['repos', 'repo', t('代码仓库', 'Repositories')],
+            ['connectors', 'plug', t('连接器使用规则', 'Connector guidance')], ['model', 'clock', t('复盘模型和定时', 'Review model & schedule')],
+            ['agents', 'file', 'AGENTS.md']].map(([id, glyph, label]) => h('button', { key: id, type: 'button',
+              className: `setting-link ${active === id ? 'current' : ''}`, 'aria-current': active === id ? 'location' : undefined,
+              onClick: () => goSection(id) }, icon(glyph, 17), label)))
+        const navigation = h('div', { className: 'tabs', role: 'tablist', 'aria-label': t('项目导航', 'Project navigation') },
           ...tabs.map(([key, label], i) => h('button', { type: 'button', role: 'tab', id: `opc-${key}`, key,
             'aria-selected': tab === key, 'aria-controls': 'opc-content', tabIndex: tab === key ? 0 : -1,
             onClick: () => go(key), onKeyDown: e => {
               const next = { ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key]
               if (next === undefined) return
               e.preventDefault(); go(tabs[next][0]); e.currentTarget.parentElement.children[next].focus()
-            } }, label)))
+            } }, icon(tabIcon[key], 18), label)))
         const wrap = (...nodes) => h('div', { className: 'opc-dsh', ref: viewport }, h('style', null, styles),
-          h('header', null, h('div', { className: 'inner' }, h('div', { className: 'project' },
-            h('div', { className: 'mark' }, h(Icon, { size: 22 })),
-            h('div', { className: 'grow' }, h('span', { className: 'identity' }, t('OPC 产研工作台','OPC workbench'), snap?.plugin?.version && ` v${snap.plugin.version}`),
-              h('h1', { className: 'truncate', title: root }, root ? project : t('请选择项目目录','Select a project folder'))), summary,
-            snap && btn(t('切换项目','Switch'), () => go('settings')), (snap || notice) && refreshBtn),
-            status, snap && navigation)),
+          h('header', { className: 'page-header' }, h('div', { className: 'inner' },
+            h('div', { className: 'hero' },
+              h('img', { className: 'art', src: storefront, alt: '', 'aria-hidden': true }),
+              h('div', { className: 'brand' }, h('span', { className: 'brandmark' }, icon('terminal', 21)), t('OPC 产研工作台', 'OPC workbench'),
+                snap?.plugin?.version && h('span', { className: 'version' }, `v${snap.plugin.version}`), h('span', { className: 'preview' }, t('工作台', 'Workbench'))),
+              h('h1', { title: root }, root ? project : t('请选择项目目录', 'Select a project folder')),
+              h('div', { className: 'hero-foot' }, summary || h('div', null),
+                h('div', { className: 'hero-actions' },
+                  (snap || notice) && h('button', { type: 'button', className: 'light icon-button', title: t('刷新', 'Refresh'), 'aria-label': t('刷新', 'Refresh'), disabled: !!busy, onClick: () => run(t('刷新', 'Refresh'), 'snapshot') }, icon('refresh', 17)),
+                  snap && h('button', { type: 'button', className: 'secondary', onClick: () => { go('settings'); scrollToSection('workspace') } }, icon('swap', 16), t('切换项目', 'Switch project'))))),
+            status && h('div', { className: 'notice-row' }, status),
+            snap && navigation)),
           h('main', { id: 'opc-content', role: 'tabpanel', tabIndex: 0, 'aria-labelledby': snap ? `opc-${tab}` : undefined, key: root },
             snap?.warning && h('p', { className: 'bad', role: 'alert' }, snap.warning),
-            snap && blocked && tab !== 'settings' && section(split(muted(changed ? t('项目目录尚未应用。','Project switch pending.') : t('请先设置可用的项目目录。', 'Set a project folder first.')),
-              btn(t('前往项目设置','Project settings'), () => go('settings'), false, true))), ...nodes))
-        if (!snap) return wrap(!notice && section(muted(t('正在读取工作空间…', 'Loading workspace…')), h('progress', { 'aria-label': t('加载中','Loading') })))
+            snap && blocked && tab !== 'settings' && h('div', { className: 'card blocked-banner' },
+              h('span', { className: 'muted' }, changed ? t('项目目录尚未应用。', 'Project switch pending.') : t('请先设置可用的项目目录。', 'Set a project folder first.')),
+              btn(t('前往项目设置', 'Project settings'), () => go('settings'), false, true)), ...nodes))
+        if (!snap) return wrap(!notice && h('div', { className: 'card panel' }, h('p', { className: 'muted' }, t('正在读取工作空间…', 'Loading workspace…')), h('progress', { 'aria-label': t('加载中', 'Loading') })))
         const pull = args => run(t('检查双分支并拉取生产代码', 'Checking branches and pulling production'), 'pull', repoArgs(args), out => {
           notify(`${out.dir || ''} · ${out.message || t('拉取完成', 'Pulled')} ${out.commit || ''}`, out.ok === false)
           if (out.ok !== false && args.url === url) setUrl('')
@@ -550,112 +847,115 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           if (!out?.sessionId) throw new Error(t('未返回会话编号', 'Missing session ID'))
           setSession(out.sessionId); notify(t('已新建会话', 'Session created')); open(out.sessionId)
         }
-        const start = (method, label) => btn(label, () => run(label, method, input.trim(), out => {
-          created(out); setInput('')
-        }), blocked || !input.trim(), method === 'newAnalysis')
-        const progress = job.running ? inset(h('div', { role: 'status' }, job.stage, h('progress', { 'aria-label': job.stage || t('正在复盘','Reviewing') })),
-          row(h('button', { type: 'button', disabled: cancelling, onClick: cancelReview }, t('取消复盘','Cancel review')))) :
-          job.error ? h('p', { className: 'bad', role: 'alert' }, job.error) : job.stage && muted(job.stage)
+        const start = (method, label, glyph) => h('button', { type: 'button', className: method === 'newAnalysis' ? 'main' : 'secondary', disabled: !!busy || blocked || !input.trim(),
+          onClick: () => run(label, method, input.trim(), out => { created(out); setInput('') }) }, icon(glyph, 16), label)
+        const progress = job.running ? h('div', { className: 'inset', role: 'status' }, h('div', { className: 'split' }, h('span', null, job.stage || t('正在复盘', 'Reviewing')), h('progress', { 'aria-label': job.stage || t('正在复盘', 'Reviewing') })),
+          row(h('button', { type: 'button', disabled: cancelling, onClick: cancelReview }, t('取消复盘', 'Cancel review')))) :
+          job.error ? h('p', { className: 'bad', role: 'alert' }, job.error) : job.stage && h('p', { className: 'muted' }, job.stage)
+        const setting = (id, content) => h('div', { ref: node => { settingRefs.current[id] = node } }, content)
+        const nav = settingsNav(activeSetting, scrollToSection)
         if (tab === 'home') return wrap(
-          section(title(t('新任务', 'New task')),
-            h('textarea', { value: input, maxLength: 30000, 'aria-label': t('问题或需求', 'Question or request'), rows: 3, disabled: blocked || !!busy, onChange: e => setInput(e.target.value),
+          h('section', { className: 'card composer' },
+            h('h2', null, icon('edit', 20), h('label', { htmlFor: 'opc-draft' }, t('新任务', 'New task'))),
+            h('textarea', { id: 'opc-draft', value: input, maxLength: 30000, 'aria-label': t('问题或需求', 'Question or request'), rows: 3, disabled: blocked || !!busy, onChange: e => setInput(e.target.value),
               placeholder: blocked ? t('请先应用工作空间目录', 'Apply a workspace first') : t('描述要排查的问题，或输入本次迭代的需求…', 'Describe an issue or an iteration request…') }),
-            row(start('newAnalysis', t('新建分析', 'New analysis')), start('newIteration', t('新建迭代', 'New iteration')),
-              session && btn(t('打开刚创建的会话', 'Open last session'), () => open(session), blocked))),
-          section(split(title(t('最近任务','Recent tasks')), pill(tasks.length)),
-            !tasks.length && muted(t('从上方发起分析或迭代，之后可以在这里继续。','Start an analysis or iteration above to continue it here later.')),
-            ...tasks.slice(0, count).map(task => h(TaskCard, { key: task.id, task, ctx, ui, tasks, history, open, created, viewReview })),
-            tasks.length > count && btn(t('更多任务','More tasks'), () => setCount(count + 10))),
-          section(split(title(t('最近复盘','Recent reviews')), btn(t('全部复盘','All reviews'), () => viewReview(''), false, 'light')),
-            progress, !history.length && muted(t('暂无记录。可在「复盘进化」查看如何开始。','No reviews yet. Open Reviews to get started.')),
-            ...history.slice(0, 3).map(r => h('div', { className: 'split', key: r.id },
-              h('div', { className: 'space' }, muted(`${date(r.at)} · ${r.deep ? t('深度复盘','Deep review') : t('增量复盘','Incremental review')}`), r.summary),
-              btn(t('查看复盘','View review'), () => viewReview(r.id))))))
+            h('div', { className: 'composer-foot' },
+              input ? h('span', { className: 'counter' }, `${input.length.toLocaleString()} / 30,000`) : null,
+              session && h('button', { type: 'button', className: 'last-session', disabled: !!busy || blocked, onClick: () => open(session) }, t('打开刚创建的会话', 'Open last session')),
+              start('newAnalysis', t('新建分析', 'New analysis'), 'search'), start('newIteration', t('新建迭代', 'New iteration'), 'layers'))),
+          h('div', { className: 'activity' },
+            h('section', { className: 'section' },
+              h('div', { className: 'section-head' }, h('h2', null, icon('history', 20), t('最近任务', 'Recent tasks'), h('span', { className: 'count' }, tasks.length)),
+                tasks.length > count && btn(t('收起任务', 'Show fewer'), () => setCount(6), false, 'light')),
+              tasks.length ? h('div', { className: 'grid' }, ...tasks.slice(0, count).map(task => h(TaskCard, { key: task.id, task, ctx, ui, tasks, history, open, created, viewReview }))) :
+                h('div', { className: 'card empty' }, t('从上方发起分析或迭代，之后可以在这里继续。', 'Start an analysis or iteration above to continue it here later.')),
+              tasks.length > count && h('div', { className: 'end', style: { marginTop: '14px' } }, btn(t('更多任务', 'More tasks'), () => setCount(count + 6)))),
+            h('section', { className: 'section' },
+              h('div', { className: 'section-head' }, h('h2', null, icon('reviews', 20), t('最近复盘', 'Recent reviews'), h('span', { className: 'count' }, history.length)),
+                h('button', { type: 'button', className: 'link-button', onClick: () => viewReview('') }, t('全部复盘', 'All reviews'), icon('arrow', 15))),
+              progress && h('div', { style: { marginBottom: '14px' } }, progress),
+              history.length ? h('div', { className: 'grid' }, ...history.slice(0, 4).map(r => h('div', { key: r.id, style: { display: 'contents' } }, h(ReviewCard, { ui, review: r, tasks, running: job.running, show: false, toggle: () => viewReview(r.id) })))) :
+                h('div', { className: 'card empty' }, t('暂无记录。可在「复盘进化」查看如何开始。', 'No reviews yet. Open Reviews to get started.')))))
         if (tab === 'library') return wrap(h(Library, { snap, ui }))
         if (tab === 'reviews') {
           const review = (deep, label) => btn(label, () => run(label, 'reviewNow', reviewArgs(snap, 'reviewNow', deep), () => {}), blocked || job.running || !settings.model, !deep)
           const selected = history.find(r => r.id === pinned)
           const records = pendingOnly ? history.filter(r => r.changes.some(c => c.status === 'pending')) :
             selected ? [selected, ...history.filter(r => r !== selected)] : history
-          return wrap(section(split(title(t('复盘进化','Reviews')), btn(t('模型设置','Model settings'), () => go('settings'))),
-            settings.model ? muted(`${settings.provider} / ${settings.model} · ${t('每日调用上限','Daily limit')} ${settings.limit} · ${settings.auto ? t('低风险自动应用','Auto-apply low-risk changes') : t('人工确认','Manual approval')}`) :
-              muted(t('请先在项目设置中选择并保存 DSH 复盘模型。','Choose and save a DSH model in Project settings first.')),
-            draft && muted(t('存在未保存的复盘设置，本次使用已保存的配置。','Unsaved changes are not used. Reviews use the saved settings.')),
-            muted(t('增量复盘只看有变化的任务，深度复盘还会跨任务对照经验。将向模型提供商发送过滤后的会话和归档摘要、知识与反馈，按模型计费。', 'Incremental reviews check changed tasks; deep reviews compare across tasks. Filtered session and archive summaries, knowledge and feedback go to the model provider and may incur charges.')),
-            row(review(false, t('增量复盘','Incremental review')), review(true, t('深度复盘','Deep review'))), progress),
-          section(split(title(t('复盘历史','Review history')), row(pill(t(`${pending} 条待确认`, `${pending} pending`)),
-            btn(pendingOnly ? t('查看全部','View all') : t('只看待确认','Show pending'), () => { setPinned(''); setReviewId(''); setPendingOnly(!pendingOnly) }, !pending && !pendingOnly))),
-            !history.length && muted(t('暂无记录。完成任务后，可先尝试增量复盘。','No history. Try an incremental review after completing a task.')),
-            pendingOnly && !pending && muted(t('已处理全部待确认建议。','No pending suggestions left.')),
-            ...records.map(r => h(ReviewCard, { key: r.id, ui, review: pendingOnly ? { ...r, changes: r.changes.filter(c => c.status === 'pending') } : r, tasks,
-              running: job.running, show: pendingOnly || r.id === reviewId, toggle: pendingOnly ? null : () => setReviewId(r.id === reviewId ? '' : r.id) }))))
+          return wrap(
+            h('section', { className: 'card panel' },
+              h('div', { className: 'split' }, h('h2', null, icon('reviews', 20), t('复盘进化', 'Reviews')),
+                btn(t('模型设置', 'Model settings'), () => { go('settings'); scrollToSection('model') }, false, 'light')),
+              h('p', null, settings.model ? `${settings.provider} / ${settings.model} · ${t('每日调用上限', 'Daily limit')} ${settings.limit} · ${settings.auto ? t('低风险自动应用', 'Auto-apply low-risk changes') : t('人工确认', 'Manual approval')}` :
+                t('请先在项目设置中选择并保存 DSH 复盘模型。', 'Choose and save a DSH model in Project settings first.')),
+              draft && h('p', { className: 'muted' }, t('存在未保存的复盘设置，本次使用已保存的配置。', 'Unsaved changes are not used. Reviews use the saved settings.')),
+              h('p', null, t('增量复盘只看有变化的任务，深度复盘还会跨任务对照经验。将向模型提供商发送过滤后的会话和归档摘要、知识与反馈，按模型计费。', 'Incremental reviews check changed tasks; deep reviews compare across tasks. Filtered session and archive summaries, knowledge and feedback go to the model provider and may incur charges.')),
+              h('div', { className: 'end' }, review(false, t('增量复盘', 'Incremental review')), review(true, t('深度复盘', 'Deep review'))),
+              progress),
+            h('section', { className: 'section' },
+              h('div', { className: 'section-head' }, h('h2', null, t('复盘历史', 'Review history'), pill(t(`${pending} 条待确认`, `${pending} pending`))),
+                btn(pendingOnly ? t('查看全部', 'View all') : t('只看待确认', 'Show pending'), () => { setPinned(''); setReviewId(''); setPendingOnly(!pendingOnly) }, !pending && !pendingOnly, 'light')),
+              !history.length && h('div', { className: 'card empty' }, t('暂无记录。完成任务后，可先尝试增量复盘。', 'No history. Try an incremental review after completing a task.')),
+              pendingOnly && !pending && h('div', { className: 'card empty' }, t('已处理全部待确认建议。', 'No pending suggestions left.')),
+              records.length > 0 && h('div', { className: 'grid' }, ...records.map(r => h('div', { key: r.id, style: { display: 'contents' } }, h(ReviewCard, { ui, review: pendingOnly ? { ...r, changes: r.changes.filter(c => c.status === 'pending') } : r, tasks,
+                running: job.running, show: pendingOnly || r.id === reviewId, toggle: pendingOnly ? null : () => setReviewId(r.id === reviewId ? '' : r.id) }))))))
         }
         const groups = { prod: t('生产', 'Production'), test: t('测试', 'Test') }
-        return wrap(
-          section(title(t('工作空间', 'Workspace')),
-            h('div', { className: 'line', style: { alignItems: 'end' } },
-              field(t('本机目录', 'Local directory'), path, setPath, '/Users/you/coding/project', 'space'),
+        return wrap(h('div', { className: 'settings' }, nav, h('div', { className: 'settings-body' },
+          setting('workspace', h('section', { className: 'card panel' },
+            h('h2', null, icon('folder', 20), t('工作空间', 'Workspace')),
+            h('div', { className: 'fields' },
+              field(t('本机目录', 'Local directory'), path, setPath, '/Users/you/coding/project', 'long'),
               btn(t('选择目录', 'Browse'), async () => {
                 let picked = null
-                try {
-                  picked = await ctx.get('uiWorkspace')?.pickDirectory?.()
-                } catch { notify(t('无法选择目录，请输入本机绝对路径。','Enter a local absolute path instead.'), true) }
+                try { picked = await ctx.get('uiWorkspace')?.pickDirectory?.() }
+                catch { notify(t('无法选择目录，请输入本机绝对路径。', 'Enter a local absolute path instead.'), true) }
                 if (typeof picked === 'string' && picked) setPath(picked)
               }),
               btn(t('应用', 'Apply'), () => run(t('设置工作空间', 'Set workspace'), 'setWorkspace', path.trim()), !path.trim() || !changed || job.running, true),
               changed && btn(t('取消', 'Cancel'), () => setPath(root))),
-            muted(changed ? t('应用后读取新目录的配置，当前项目未提交的输入会清空。', 'Applying loads the new project and clears unsent drafts.') : t('应用时创建 .workbench/ 和 .dsh/skills/，保留已有文件。', 'Creates .workbench/ and .dsh/skills/ without replacing existing files.')),
-            job.running && muted(t('请等待复盘结束或先取消，再切换项目或修改模型。','Wait for or cancel the review before switching projects or changing models.')), progress),
-          snap.configured && h(ModelSettings, { ui, snap, draft, setDraft }),
-          section(title(t('代码仓库', 'Repositories')),
-            h('div', { className: 'repo' }, field(t('SSH 仓库地址', 'SSH repository URL'), url, setUrl, 'git@host:group/repo.git'),
+            h('p', null, changed ? t('应用后读取新目录的配置，当前项目未提交的输入会清空。', 'Applying loads the new project and clears unsent drafts.') :
+              t('应用时创建 .workbench/ 和 .dsh/skills/，保留已有文件。', 'Creates .workbench/ and .dsh/skills/ without replacing existing files.')),
+            job.running && h('p', { className: 'muted' }, t('请等待复盘结束或先取消，再切换项目或修改模型。', 'Wait for or cancel the review before switching projects or changing models.')),
+            progress)),
+          setting('repos', h('section', { className: 'card panel' },
+            h('h2', null, icon('repo', 20), t('代码仓库', 'Repositories')),
+            h('div', { className: 'repo-fields' }, field(t('SSH 仓库地址', 'SSH repository URL'), url, setUrl, 'git@host:group/repo.git'),
               field(t('生产分支', 'Production'), prod, setProd, 'prod'), field(t('测试分支', 'Test'), test, setTest, 'test'),
               btn(t('拉取', 'Pull'), () => pull({ url, prodBranch: prod, testBranch: test }), blocked || !url.trim() || !prod.trim() || !test.trim(), true)),
-            muted(t('先检查两个远程分支，仅拉取生产分支。移除只取消关联，不删除本地目录。', 'Checks both branches, then pulls production only. Removing a repository keeps the local checkout.')),
-            ...snap.repos.map(repo => h('div', { key: repo.url, className: 'item' }, split(
+            h('p', null, t('先检查两个远程分支，仅拉取生产分支。移除只取消关联，不删除本地目录。', 'Checks both branches, then pulls production only. Removing a repository keeps the local checkout.')),
+            snap.repos.length === 0 && h('p', { className: 'muted' }, t('尚未关联仓库。', 'No linked repositories yet.')),
+            ...snap.repos.map(repo => h('div', { key: repo.url, className: 'repo-item' },
               h('div', { className: 'space' }, h('strong', { title: repo.url }, repo.dir),
-                muted(`${repo.prodBranch} / ${repo.testBranch} · ${repo.state?.branch || '?'} @ ${repo.state?.head || repo.lastCommit || '?'}`),
+                h('div', { className: 'muted' }, `${repo.prodBranch} / ${repo.testBranch} · ${repo.state?.branch || '?'} @ ${repo.state?.head || repo.lastCommit || '?'}`),
                 repo.lastError && h('p', { className: 'bad' }, repo.lastError)),
-              row(btn(t('重新拉取', 'Pull again'), () => pull(repo), blocked),
-                btn(t('移除', 'Remove'), () => run(t('移除关联', 'Remove link'), 'removeRepo', repo.url), blocked)))))),
-          section(title(t('连接器使用规则', 'Connector guidance')),
-            muted(t('选择后自动保存，指导新会话使用哪个数据源，不更改工具权限。选项来自本机 DSH 已配置的 MCP 连接器。', 'Selections save automatically and guide new sessions. Options come from the MCP connectors configured in this DSH profile.')),
-            ...snap.connectorGroups.map(group => {
-              const rows = group.slots.map(slot => {
+              h('div', { className: 'row' }, btn(t('重新拉取', 'Pull again'), () => pull(repo), blocked), btn(t('移除', 'Remove'), () => run(t('移除关联', 'Remove link'), 'removeRepo', repo.url), blocked, 'light')))))),
+          setting('connectors', h('section', { className: 'card panel' },
+            h('h2', null, icon('plug', 20), t('连接器使用规则', 'Connector guidance')),
+            h('p', null, t('选择后自动保存，指导新会话使用哪个数据源，不更改工具权限。选项来自本机 DSH 已配置的 MCP 连接器。', 'Selections save automatically and guide new sessions. Options come from the MCP connectors configured in this DSH profile.')),
+            ...snap.connectorGroups.map(group => h('div', { key: group.key, className: 'source-group' },
+              h('div', { className: 'muted' }, groups[group.key] || group.key),
+              h('div', { className: 'connector-fields' }, ...group.slots.map(slot => {
                 const chosen = snap.connectors?.[slot.key] || ''
                 const options = snap.availableConnectors || []
                 const optionNodes = [h('option', { key: '__none__', value: '' }, t('未选择', 'Not selected'))]
                 for (const opt of options) optionNodes.push(h('option', { key: opt.name, value: opt.name }, opt.name))
-                if (chosen && !options.some(opt => opt.name === chosen)) {
-                  optionNodes.push(h('option', { key: '__unlisted__', value: chosen }, `${chosen} (${t('未在当前配置中找到', 'not in current profile')})`))
-                }
-                return h('label', { key: slot.key, className: 'slot' },
-                  h('span', { className: 'field' }, slot.label),
-                  h('select', {
-                    value: chosen,
-                    disabled: !!busy || blocked,
-                    'aria-label': slot.label,
-                    onChange: e => {
-                      const next = { ...(snap.connectors || {}) }
-                      const value = e.target.value
-                      if (value) next[slot.key] = value
-                      else delete next[slot.key]
-                      run(t('保存连接器', 'Save connectors'), 'setConnectors', next)
-                    },
-                  }, optionNodes),
+                if (chosen && !options.some(opt => opt.name === chosen)) optionNodes.push(h('option', { key: '__unlisted__', value: chosen }, `${chosen} (${t('未在当前配置中找到', 'not in current profile')})`))
+                return h('label', { key: slot.key, className: 'connector-slot' }, slot.label,
+                  h('select', { value: chosen, disabled: !!busy || blocked, 'aria-label': slot.label,
+                    onChange: e => { const next = { ...(snap.connectors || {}) }; const value = e.target.value; if (value) next[slot.key] = value; else delete next[slot.key]; run(t('保存连接器', 'Save connectors'), 'setConnectors', next) } }, optionNodes),
                   chosen ? h('span', { className: 'picked' }, `${slot.label} → ${chosen}`) : null)
-              })
-              return h('div', { key: group.key, className: 'group' },
-                muted(groups[group.key] || group.key),
-                h('div', { className: 'slot' }, ...rows))
-            }),
-            split(h('div', { className: 'space' }, h('strong', null, 'AGENTS.md'),
-              muted(snap.agentsMd?.exists ? t('更新仓库与连接器信息，保留托管区外的文字。', 'Updates repository and connector details; keeps text outside managed sections.') : t('首次成功拉取后生成。', 'Created on first successful pull.'))),
-              row(btn(agents === null ? t('查看 AGENTS.md','View AGENTS.md') : t('收起 AGENTS.md','Hide AGENTS.md'), () => agents !== null ? setAgents(null) :
-                run(t('读取工作说明','Read instructions'), 'getAgentsMd', undefined, out => setAgents(out.text || t('暂无内容','Empty file'))), blocked || !snap.agentsMd?.exists),
-              btn(t('更新 AGENTS.md', 'Update AGENTS.md'), () => run(t('更新工作说明', 'Update instructions'), 'updateAgentsMd'), blocked || !snap.repos.length))),
-            agents !== null && h('pre', { tabIndex: 0 }, agents)),
-          h(About, { snap, t }))
+              })))))),
+          snap.configured && setting('model', h(ModelSettings, { ui, snap, draft, setDraft })),
+          setting('agents', h('section', { className: 'card panel' },
+            h('h2', null, icon('file', 20), 'AGENTS.md'),
+            h('p', null, snap.agentsMd?.exists ? t('更新仓库与连接器信息，保留托管区外的文字。', 'Updates repository and connector details; keeps text outside managed sections.') : t('首次成功拉取后生成。', 'Created on first successful pull.')),
+            agents !== null && h('pre', { tabIndex: 0 }, agents),
+            h('div', { className: 'end' },
+              btn(agents === null ? t('查看 AGENTS.md', 'View AGENTS.md') : t('收起 AGENTS.md', 'Hide AGENTS.md'), () => agents !== null ? setAgents(null) :
+                run(t('读取工作说明', 'Read instructions'), 'getAgentsMd', undefined, out => setAgents(out.text || t('暂无内容', 'Empty file'))), blocked || !snap.agentsMd?.exists),
+              btn(t('更新 AGENTS.md', 'Update AGENTS.md'), () => run(t('更新工作说明', 'Update instructions'), 'updateAgentsMd'), blocked || !snap.repos.length, true)))),
+          h('div', { className: 'about' }, h(About, { snap, t })))))
       }
     }
     return {

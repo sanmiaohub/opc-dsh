@@ -77,11 +77,25 @@ test('工作台默认打开，保留宿主槽位、键盘切换与窄屏布局',
   assert.match(source, /\[tab, setTab\] = useState\('home'\)/)
   assert.match(source, /role: 'tablist'/)
   assert.match(source, /ArrowRight/)
-  assert.match(source, /position:sticky;top:0/)
+  assert.match(source, /\.opc-dsh \.page-header \{position:static/)
+  assert.match(source, /\.opc-dsh \.tabs \{display:flex;flex-wrap:wrap;justify-content:center/)
+  assert.match(source, /\.opc-dsh \.settings \{display:grid;grid-template-columns:205px minmax\(0,1fr\)/)
   assert.match(source, /@container \(max-width:420px\)/)
   assert.match(source, /name: 'main', key: 'opc-workbench'/)
   assert.match(source, /name: 'sidebar.panellist', id: 'opc-workbench'/)
   assert.doesNotMatch(source, /dangerouslySetInnerHTML|@deepseek-ai\/dsh-client-/)
+})
+
+test('正式页面保留卡片布局、数据插画合法属性和设置目录样式', () => {
+  const art = source.slice(source.indexOf('const storefront ='), source.indexOf('const glyphs ='))
+  assert.doesNotMatch(art, /stopColor|strokeWidth|strokeLinecap|strokeLinejoin/)
+  assert.match(source, /card record task-record/)
+  assert.match(source, /card record review-record/)
+  assert.match(source, /card record library-record/)
+  assert.match(source, /h\('section', \{ className: 'card panel' \}/)
+  assert.match(source, /\.setting-link\.current/)
+  assert.match(source, /:where\(button\):not\(:disabled\):hover/)
+  assert.doesNotMatch(source, /section\(\{ className:/)
 })
 
 test('继续使用最后一个会话；关联候选不混入其他项目、子会话、空会话或已关联会话', () => {
