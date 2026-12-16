@@ -37,6 +37,14 @@
 2. 在插件根目录运行 `npm run release:check`，检查清单、日志和回归测试。用 `git status`、`git diff` 审查变更，只提交需要发布的文件。运行 `npm run release:tag` 再次验证并在当前提交打本地标签；拒绝非独立仓库、未提交改动、重复或倒退版本，不推送。
 3. 本地链接未改变时，无需重新添加。完全退出再打开 DSH，检查工作台顶部版本，必要时刷新网页。切换本地标签只改变代码，不会撤销复盘或恢复业务数据。
 
+### 通知 OPC 插件市场
+
+首次配置：创建细粒度 GitHub 令牌，仅选择 `sanmiaohub/opc-dsh-market`，授予 Actions 读写权限。在 **opc-dsh** 的 Settings → Secrets and variables → Actions 中将它保存为仓库 Secret `OPC_MARKET_ACTIONS_TOKEN`，到期后在同一位置更新。不要将令牌写入代码或日志。
+
+发布时先 `git push origin main`，再单独推送新建的正式标签（例如 `git push origin v0.3.4`）。[Notify OPC market](https://github.com/sanmiaohub/opc-dsh/actions/workflows/notify-market.yml) 请求市场仓库从 `main` 运行 [Publish OPC market](https://github.com/sanmiaohub/opc-dsh-market/actions/workflows/deploy.yml)。前者成功只表示请求已受理，发布结果以市场部署记录和[线上索引](https://sanmiaohub.github.io/opc-dsh-market/index.json)为准。
+
+普通分支推送、预发布标签和标签删除不会通知市场。需要补发时，在 Notify OPC market 选择 Run workflow → main；市场原有的每小时检查和手动部署保持不变。
+
 **数据兼容**：配置与工作空间分别使用 `schemaVersion`，复盘、额度状态和反馈保留各自的 `version`。升级前请备份项目资料及全局配置。无版本配置仍可读取，首次保存（含后台整理）前在原目录保留 `config.json.pre-v1.<唯一编号>.bak`，随后原子替换；首次初始化旧工作空间时补充 `.workbench/schema.json`，不批量重写原有文档。遇到不兼容的标记，使用匹配版本的插件，切勿删除标记绕过保护。未实现通用降级。
 
 **代码回退**：退出 DSH，确保工作树干净，以 `git tag --list` 选择已验证且兼容数据的版本，再用 `git switch --detach <标签>` 切换；`git switch main` 返回主线。若需恢复配置，请先保存现状并核对备份对应的时间和格式。早期代码不认识新标记，切勿让旧版直接写入它不支持的数据。
