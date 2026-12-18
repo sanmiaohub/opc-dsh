@@ -31,6 +31,34 @@ export function safeFactText(value, max = 2000) {
   return line(value, max)
 }
 
+// The Host checks these observations against the workspace. Persist only bounded
+// coordinates, never the tool request, response, model output or connector name.
+const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/u.test(s)
+function proof(value) {
+  if (!value || !number(value.at) || !value.at) return null
+  const { kind, scope, at, path, line: start, end, hash, slot, connectorHash } = value
+  const label = line(value.label, 160)
+  if (!label) return null
+  if (kind === 'code') {
+    if (scope !== 'workspace' || !line(path, 140) || /[\s\\:]/u.test(path) ||
+        path.split('/').some(s => !s || s === '.' || s === '..') || !number(start) || !start ||
+        !number(end) || end < start || end - start >= 8 || end > 1000000 || !digest(hash)) return null
+    return { kind, label, scope, at, path, line: start, end, hash }
+  }
+  const service = kind === 'schema' || kind === 'database' ? 'db' : kind
+  if (!['schema','database','redis','log'].includes(kind) || !['prod','test'].includes(scope) ||
+      slot !== `${scope}.${service}` || !digest(connectorHash)) return null
+  return { kind, label, scope, at, slot, connectorHash }
+}
+
+function checkedVerification(value) {
+  if (!value || !number(value.at) || !value.at || !Array.isArray(value.proofs) || value.proofs.length > 32) return null
+  const { at, basis } = value, summary = line(value.summary, 2000)
+  if (!summary || !['user','evidence'].includes(basis) || (basis === 'evidence') !== (value.proofs.length > 0)) return null
+  const proofs = Array.from(value.proofs, proof)
+  return proofs.every(Boolean) ? { at, basis, summary, proofs } : null
+}
+
 function fields(item) {
   if (!item || !categories.has(item.category)) return null
   const key = typeof item.key === 'string' && fold(item.key)
@@ -83,6 +111,13 @@ function load(cwd) {
     ids.add(f.id)
   }
   if (db.history.some(f => !ids.has(f?.id) || !fields(f)) || db.sources.some(s => !sourceOK(s) || !ids.has(s.factId))) invalid()
+  for (const f of [...db.facts, ...db.history]) {
+    if (f.sources !== undefined || (f.alternative !== undefined && !line(f.alternative, 2000))) invalid()
+    if (f.verification !== undefined) {
+      f.verification = checkedVerification(f.verification)
+      if (!f.verification) invalid()
+    }
+  }
   return { before, db }
 }
 
@@ -110,6 +145,87 @@ export function factHistory(cwd, id) {
   return load(cwd).db.history.filter(f => f.id === id).reverse()
 }
 
+const reviewable = fact => !fact.userEdited && (fact.status === 'candidate' || fact.status === 'conflict')
+
+// A comparison freezes two records. Link both to the same evidence set; a
+// second, independent review of the mirror must not activate the opposite text.
+function conflictPairs(db) {
+  const pairs = new Map(), conflicts = new Map(db.facts.filter(f => f.status === 'conflict').map(f => [f.id, f.version]))
+  for (const s of db.sources) {
+    if (!s.id.startsWith('compare:') || !Array.isArray(s.evidence)) continue
+    // The old store sorts coordinates, so do not rely on left/right order.
+    const coords = s.evidence.map(ref => /^fact:([^:]+):(\d+)$/u.exec(ref))
+    const a = coords.find(c => c?.[1] === s.factId), b = coords.find(c => c && c[1] !== s.factId)
+    if (!a || !b || s.version !== Number(a[2]) + 1) continue
+    const second = Number(b[2]) + 1
+    if (conflicts.get(a[1]) === s.version) pairs.set(a[1], { id: b[1], version: second })
+    if (conflicts.get(b[1]) === second) pairs.set(b[1], { id: a[1], version: s.version })
+  }
+  return pairs
+}
+
+// Host-only join. Neither recall nor the list/history routes receive this view.
+export function reviewTargets(cwd) {
+  const { db } = load(cwd)
+  const targets = new Map(db.facts.filter(reviewable).map(f => [f.id, { ...f, sources: [] }]))
+  for (const s of db.sources) targets.get(s.factId)?.sources.push(s)
+  for (const [id, peer] of conflictPairs(db)) {
+    const f = targets.get(id), other = targets.get(peer.id)
+    if (f?.status !== 'conflict') continue
+    if (other?.status !== 'conflict' || other.version !== peer.version || other.text !== f.alternative || other.alternative !== f.text) {
+      targets.delete(id); continue
+    }
+    f.peer = other.id
+    f.sources = [...new Set([...f.sources, ...other.sources])]
+  }
+  for (const f of targets.values()) f.sources.sort((a, b) => b.updatedAt - a.updatedAt || b.version - a.version)
+  return [...targets.values()]
+}
+
+export function recheckFact(cwd, { id, version, text, verification, source }) {
+  const checked = checkedVerification(verification)
+  if (!checked || !sourceOK(source) || !line(text, 2000)) return false
+  const state = load(cwd), { db } = state
+  const fact = db.facts.find(f => f.id === id)
+  if (!fact || fact.version !== version || !reviewable(fact) || fact.verification?.at > checked.at ||
+      (text !== fact.text && text !== fact.alternative)) return false
+  if (db.facts.some(f => f.id !== id && f.category === fact.category && same(f.scope, fact.scope) &&
+      (f.status === 'invalid' || f.status === 'superseded') && same(f.text, text))) return false
+  const peer = fact.status === 'conflict' && conflictPairs(db).get(id)
+  if (peer) {
+    const other = db.facts.find(f => f.id === peer.id)
+    if (!other || other.userEdited || other.version !== peer.version || other.status !== 'conflict' ||
+        other.text !== fact.alternative || other.alternative !== fact.text) return false
+    retire(db, other, fact)
+  }
+  let latest = 0
+  for (const s of db.sources) if (s.factId === id || s.factId === peer?.id) latest = Math.max(latest, s.updatedAt)
+  if (source.updatedAt < latest) return false
+  const evidence = source.evidence ?? []
+  if (!Array.isArray(evidence) || evidence.length > 32 || !evidence.every(coord)) return false
+  // Re-reading the same materials must not make them newer than an incoming
+  // correction. The actual check time belongs in verification.at only.
+  const updatedAt = source.id.startsWith('recheck:') ? latest : source.updatedAt
+  revise(db, fact, { text, status: 'active', alternative: undefined, verification: checked })
+  db.sources.push({ factId: id, version: fact.version, id: source.id, cursor: source.cursor,
+    updatedAt, evidence, signature: hash([id, version, source.id, source.cursor, text, checked]) })
+  save(cwd, state)
+  return true
+}
+
+export function expireFacts(cwd, isCurrent, onlyId) {
+  const state = load(cwd), { db } = state
+  let count = 0
+  for (const f of db.facts) {
+    if ((onlyId && f.id !== onlyId) || f.status !== 'active' || f.userEdited || !f.verification || isCurrent(f.verification)) continue
+    // Keep the old coordinates for a fresh read, not as a trust grant.
+    revise(db, f, { status: 'candidate' })
+    count++
+  }
+  if (count) save(cwd, state)
+  return count
+}
+
 function revise(db, fact, patch) {
   db.history.push({ ...fact })
   Object.assign(fact, patch, { version: fact.version + 1, updatedAt: Date.now() })
@@ -127,14 +243,14 @@ function aliases(fact, other) {
 }
 
 function retire(db, fact, target, manual = false) {
-  revise(db, fact, { status: 'superseded', supersededBy: target.id, userEdited: manual, alternative: undefined })
+  revise(db, fact, { status: 'superseded', supersededBy: target.id, userEdited: manual, alternative: undefined, verification: undefined })
 }
 
 // Identical body or explicit merge adds provenance, not another copy of the fact.
 function merge(db, target, other, from, status, manual = false) {
   const names = aliases(target, other)
   if (manual || status !== target.status || JSON.stringify(names) !== JSON.stringify(target.aliases)) {
-    revise(db, target, { aliases: names, status, userEdited: manual })
+    revise(db, target, { aliases: names, status, userEdited: manual, verification: manual ? undefined : target.verification })
   }
   if (from && from !== target) retire(db, from, target, manual)
 }
@@ -143,8 +259,15 @@ function applyOne(db, item, source, seen, latest) {
   const values = fields(item)
   if (!values || !operations.has(item.op) || !live(item) || !Array.isArray(item.evidence) ||
       !item.evidence.length || item.evidence.length > 32 || !item.evidence.every(coord)) return 'skipped'
-  const { op, targetId, status } = item, evidence = [...new Set(item.evidence)].sort()
-  const signature = hash([source.id, source.cursor, values, op, targetId, status, evidence])
+  const { targetId, status } = item, evidence = [...new Set(item.evidence)].sort()
+  let op = item.op
+  const verification = status === 'active' && checkedVerification(item.verification)
+  if (status === 'active' && item.verification !== undefined && !verification) return 'skipped'
+  if (verification) values.verification = verification
+  // A replay may have a new wall clock, but the exact same proof. Keep the
+  // previous signature for legacy rows, and never use the check time for ordering.
+  const signedValues = verification ? { ...values, verification: { basis: verification.basis, proofs: verification.proofs } } : values
+  const signature = hash([source.id, source.cursor, signedValues, op, targetId, status, evidence])
   if (seen.has(signature)) return 'skipped'
   const scoped = db.facts.filter(f => same(f.scope, values.scope) && f.category === values.category)
   const keyed = scoped.findLast(f => f.key === values.key)
@@ -154,18 +277,33 @@ function applyOne(db, item, source, seen, latest) {
   // Comparison time is not a source timestamp. Recheck the two versions that
   // were actually compared and carry forward only their real evidence clocks.
   const comparing = source.id.startsWith('compare:')
+  if (!comparing && fact?.status === 'conflict' && !fact.userEdited && verification &&
+      (values.text === fact.text || values.text === fact.alternative) && source.updatedAt >= (latest.get(fact.id) ?? 0)) {
+    // Keep new supporting coordinates without allowing a one-sided extraction
+    // to settle an existing disagreement. The deep pass must check both sides.
+    seen.add(signature)
+    latest.set(fact.id, source.updatedAt)
+    db.sources.push({ factId: fact.id, version: fact.version, id: source.id, cursor: source.cursor,
+      updatedAt: source.updatedAt, evidence, signature })
+    return 'merged'
+  }
   let updatedAt = source.updatedAt, other
   if (comparing) {
-    if (!fact || !['merge','conflict'].includes(op)) return 'skipped'
+    if (!fact || status !== 'candidate' || !['merge','conflict'].includes(op)) return 'skipped'
     other = scoped.find(f => f.id === item.id) ?? (op === 'merge' ? keyed : exact)
     if (!other || other === fact || [fact, other].some(f => f.userEdited || f.status !== 'candidate' ||
         !evidence.includes(`fact:${f.id}:${f.version}`))) return 'skipped'
     updatedAt = Math.max(latest.get(fact.id) ?? 0, latest.get(other.id) ?? 0)
   }
-  // A conflict may flag a manual decision for review, never overwrite its text.
+  // A new, unproved correction can suspend a verified answer, not replace it.
+  // A manually chosen answer is still locked, including after an explicit conflict.
+  if (fact?.verification && !fact.userEdited && fact.status === 'active' && !verification &&
+      ['add','update','enrich','supersede'].includes(op) && fact.text !== values.text) op = 'conflict'
   const blocked = f => f && (!live(f) || latest.get(f.id) > updatedAt ||
-    (op !== 'conflict' && (f.userEdited || (f.status === 'active' && status !== 'active'))))
-  if (blocked(fact) || blocked(keyed) || (exact?.status === 'invalid' && exact !== fact)) return 'skipped'
+    (verification && f.verification?.at > verification.at) ||
+    (op !== 'conflict' && (f.userEdited || (f.status === 'active' && status !== 'active') ||
+      (f.verification && status === 'active' && !verification))))
+  if (blocked(fact) || blocked(keyed) || (exact && exact !== fact && ['invalid','superseded'].includes(exact.status))) return 'skipped'
   if (op === 'conflict' && fact && same(fact.text, values.text)) return 'skipped'
   let result
   if (!fact) {
@@ -174,13 +312,19 @@ function applyOne(db, item, source, seen, latest) {
     if (source.id === 'legacy') fact.userEdited = true
     result = 'added'
   } else if (op === 'invalidate') {
-    revise(db, fact, { status: 'invalid' })
+    revise(db, fact, { status: 'invalid', verification: undefined })
     result = 'invalidated'
   } else if (op === 'conflict' || (op === 'add' && !same(fact.text, values.text))) {
     if (other) revise(db, other, { status: 'conflict', alternative: fact.text })
     revise(db, fact, { status: 'conflict', alternative: values.text })
     result = 'conflicts'
+  } else if (verification && fact.text === values.text && (op !== 'merge' || keyed === fact) &&
+             (fact.status === 'candidate' || !fact.verification || hash(fact.verification.proofs) !== hash(verification.proofs))) {
+    revise(db, fact, { aliases: aliases(fact, values), status, verification })
+    result = 'updated'
   } else if (op === 'merge' || same(fact.text, values.text)) {
+    // Verification belongs to the exact text it checked, not to a synonym.
+    if (verification && fact.status === 'candidate') return 'skipped'
     merge(db, fact, op === 'merge' && keyed && keyed !== fact ? keyed : values, keyed, status)
     result = 'merged'
   } else if (op === 'supersede') {
@@ -189,7 +333,7 @@ function applyOne(db, item, source, seen, latest) {
     fact = replacement
     result = 'updated'
   } else {
-    revise(db, fact, { ...values, key: fact.key, aliases: aliases(values, fact), status })
+    revise(db, fact, { ...values, key: fact.key, aliases: aliases(values, fact), status, verification: verification || undefined })
     result = 'updated'
   }
   seen.add(signature)
@@ -203,12 +347,17 @@ export function applyFacts(cwd, items, source) {
   if (!Array.isArray(items) || !sourceOK(source)) throw Error('知识批次或来源无效')
   const state = load(cwd), { db } = state
   const counts = { added: 0, updated: 0, merged: 0, conflicts: 0, skipped: 0, invalidated: 0 }
+  Object.defineProperty(counts, 'verified', { value: 0, writable: true })
   const seen = new Set(), latest = new Map()
   for (const s of db.sources) {
     seen.add(s.signature)
     latest.set(s.factId, Math.max(latest.get(s.factId) ?? 0, s.updatedAt))
   }
-  for (const item of items) counts[applyOne(db, item, source, seen, latest)]++
+  for (const item of items) {
+    const result = applyOne(db, item, source, seen, latest)
+    counts[result]++
+    if ((result === 'added' || result === 'updated') && item.status === 'active' && item.verification) counts.verified++
+  }
   if (counts.skipped < items.length) save(cwd, state)
   return counts
 }
@@ -227,7 +376,7 @@ export function actionFact(cwd, { id, action, text, version, targetId, targetVer
     if (!['verify', 'edit', 'invalidate'].includes(action)) throw Error('未知知识操作')
     const body = action === 'edit' ? line(text, 2000) : fact.text
     if (!body) throw Error('知识正文为空、过长或含不允许的内容')
-    revise(db, fact, { status: action === 'invalidate' ? 'invalid' : 'active', text: body, userEdited: true, alternative: undefined })
+    revise(db, fact, { status: action === 'invalidate' ? 'invalid' : 'active', text: body, userEdited: true, alternative: undefined, verification: undefined })
   }
   save(cwd, state)
   return { ok: true, fact }

@@ -80,8 +80,173 @@ async function setup(t, cwd = temporary('project'), root = temporary('profile'))
   }
   const review = async args => { await call('reviewNow', args); return wait() }
   if (!(await call('snapshot')).configured) await call('setWorkspace', cwd, '')
-  return { host, call, snap, create, ask, append, close, migrate, wait, review, root, cwd, model, requests }
+  return { host, call, snap, create, ask, append, close, migrate, wait, review, root, cwd, model, requests, sessions }
 }
+
+const rule = { ...fact, text: '足迹弹窗的 weeklyLimit 为 2。', scope: '工作区代码' }
+const sourceLine = 'const weeklyLimit = 2;'
+function observed(f, id = 'proofChat', external = false) {
+  const time = Date.now() - 100
+  f.append(id, '足迹弹窗的额度？', time)
+  const { records } = f.sessions.get(id)
+  const push = (type, data, extra = {}) => records.push({ event: { type, time, seq: records.length + 1,
+    data: { turn: 1, step: 1, ...data }, ...extra } })
+  const path = join(f.cwd, 'quota.js'), callId = 'read1'
+  writeFileSync(path, sourceLine)
+  const args = external ? { query: 'SELECT COUNT(*) AS n FROM footprints' } : { file_path: 'quota.js' }
+  push('turn/start', {})
+  push('tool/call', { callId, name: external ? 'mcp__mydb__execute_sql' : 'read', arguments: JSON.stringify(args) })
+  push('tool/result', { message: { role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, isError: false,
+    content: content(external ? '[{"n":2}]' : sourceLine) }, meta: external ? undefined :
+    { path, offset: 1, totalLines: 1, lines: [{ number: 1, text: sourceLine }] } }, { surfaceOp: 'append', sourceEventSeqs: [records.length] })
+  push('assistant/message', { step: 2, message: { content: content(external ? 'footprints 当时有 2 条' : rule.text) } })
+  push('turn/end', { reason: { kind: 'completed' } })
+}
+
+async function evidenceProject(t, limit = 10) {
+  const f = await setup(t)
+  await f.migrate(); await f.call('saveReviewSettings', { ...settings, limit })
+  f.enable = async () => {
+    const snap = await f.call('snapshot')
+    return f.call('setEvidence', { enabled: true, expectedSettings: snap.evolution.settings, expectedDaily: snap.daily })
+  }
+  f.reply = p => p.mode === 'verify' ? JSON.stringify({ checks: [{ id: 'c1', verdict: 'supported',
+    summary: '对应属性的值与描述相符。', citations: [{ ref: 'p1', quote: p.observations[0].text }] }] }) :
+    [{ ...rule, evidence: p.rows.filter(r => r.role !== 'user').map(r => r.ref) }]
+  f.model.reply = f.reply
+  return f
+}
+
+test('启用只需一次：历史重扫、独立核对、自动生效，代码变化即时阻止召回并可重读', async t => {
+  const f = await evidenceProject(t)
+  observed(f)
+  await f.review()
+  assert.equal((await f.snap()).facts[0].status, 'candidate')
+  assert.ok(!JSON.stringify(f.requests).includes(sourceLine))
+  await assert.rejects(f.call('setEvidence', { enabled: true, expectedSettings: {}, expectedDaily: false }), /变更/)
+  await f.enable()
+  assert.equal((await f.review()).error, '')
+  const v = await f.snap(), first = v.facts[0]
+  assert.deepEqual(f.requests.map(p => p.mode), ['extract','extract','verify'])
+  assert.equal(first.status, 'active'); assert.equal(first.verification.proofs[0].label, 'quota.js:1')
+  assert.equal(v.runtime.runs[0].verified, 1)
+  assert.doesNotMatch(JSON.stringify([v, f.requests]), /proofChat|"hash"|"answerSeq"/)
+  assert.ok(!JSON.stringify(f.requests.at(-1)).includes('足迹弹窗的额度？'))
+  const a = await f.create('ordinary')
+  assert.match(await f.ask(a, 1), /weeklyLimit/)
+  await f.review(); assert.equal(f.requests.length, 3)
+  writeFileSync(join(f.cwd, 'quota.js'), 'let weeklyLimit = 2;')
+  assert.doesNotMatch(await f.ask(a, 2), /weeklyLimit/)
+  assert.equal((await f.snap()).facts[0].stale, true)
+  await f.review({ deep: true })
+  assert.equal(f.requests.at(-1).observations[0].text, 'let weeklyLimit = 2;')
+  const after = await f.snap()
+  assert.equal(after.runtime.runs[0].expired, 1); assert.equal(after.facts[0].status, 'active')
+  assert.equal(after.facts[0].version, first.version + 2)
+  await f.call('setEvidence', { enabled: false }); await f.review()
+  assert.equal(f.requests.length, 4)
+})
+
+test('额度用尽保留线索，单条补证只处理选定来源，不改其他会话游标', async t => {
+  const f = await evidenceProject(t, 1); await f.enable(); observed(f)
+  await f.review()
+  const item = (await f.snap()).facts[0]
+  assert.equal(item.status, 'candidate'); assert.equal(f.requests.length, 1)
+  assert.doesNotMatch(await f.ask(await f.create('new'), 1), /weeklyLimit/)
+  const args = { deep: true, factId: item.id, factVersion: item.version }
+  await assert.rejects(f.review({ ...args, factVersion: 8 }), /已变化/)
+  await f.call('saveReviewSettings', settings); f.append('else', '绝不能发给单条检查的其他会话')
+  assert.equal((await f.review(args)).error, '')
+  assert.equal(f.requests.length, 2); assert.equal(f.requests[1].mode, 'verify')
+  assert.equal((await f.snap()).facts[0].status, 'active')
+  await f.review(); assert.match(JSON.stringify(f.requests.at(-1)), /绝不能发给单条检查的其他会话/)
+})
+
+test('配置的历史统计只在对应环境生效，改绑后不可再用于回答', async t => {
+  const f = await evidenceProject(t); await f.call('setConnectors', { 'test.db': 'mydb' }); await f.enable()
+  observed(f, 'statistics', true)
+  f.model.reply = p => p.mode === 'verify' ? f.reply(p) : [{ ...f.reply(p)[0], category: 'data',
+    scope: '测试环境', text: '足迹弹窗统计表 footprints 当时有 2 条。' }]
+  await f.review()
+  assert.equal((await f.snap()).facts[0].verification.proofs[0].scope, 'test')
+  assert.doesNotMatch(JSON.stringify(f.requests), /mydb|SELECT|COUNT\(/u)
+  await f.call('setConnectors', {})
+  await f.call('setConnectors', { 'prod.db': 'mydb' })
+  assert.doesNotMatch(await f.ask(await f.create('new'), 1), /footprints/)
+  await f.review(); assert.equal((await f.snap()).facts[0].status, 'candidate')
+  assert.ok(!f.requests.at(-1).rows.some(row => row.role === 'observation'))
+})
+
+test('假引文与模型自报状态不能晋升；相同材料补证失败后不重复扣费', async t => {
+  const f = await evidenceProject(t); await f.enable(); observed(f)
+  f.model.reply = p => p.mode === 'verify' ? f.reply(p).replace(sourceLine, 'fake') :
+    [{ ...f.reply(p)[0], status: 'active', verification: { basis: 'user' } }]
+  await f.review(); await f.review({ deep: true })
+  const count = f.requests.length
+  await f.review({ deep: true }); assert.equal(f.requests.length, count)
+  assert.equal((await f.snap()).facts[0].status, 'candidate')
+})
+
+test('独立核对期间变更代码，拒绝提交并保留待重试分片', async t => {
+  const f = await evidenceProject(t); await f.enable(); observed(f)
+  f.model.reply = p => {
+    if (p.mode === 'verify') writeFileSync(join(f.cwd, 'quota.js'), 'let weeklyLimit = 3;')
+    return f.reply(p)
+  }
+  assert.match((await f.review()).error, /证据/)
+  const snap = await f.snap(); assert.equal(snap.facts.length, 0); assert.equal(snap.runtime.pending, 1)
+})
+
+test('冲突先冻结：深度复盘必须核对两个版本，不能只选看起来更可信的一个', async t => {
+  const f = await evidenceProject(t); await f.enable(); observed(f); await f.review()
+  f.append('disagree', '足迹弹窗的 weeklyLimit 改为 3。', Date.now())
+  f.model.reply = () => [{ ...rule, text: '足迹弹窗的 weeklyLimit 为 3。' }]
+  await f.review()
+  const item = (await f.snap()).facts[0]
+  assert.equal(item.status, 'conflict')
+  f.model.reply = f.reply
+  await f.review({ deep: true })
+  const last = f.requests.at(-1)
+  assert.equal(last.conflict, true); assert.equal(last.claims.length, 2)
+  assert.equal((await f.snap()).facts[0].status, 'conflict')
+  f.model.reply = p => {
+    const reply = JSON.parse(f.reply(p))
+    reply.checks.push({ id: 'c2', verdict: 'contradicted' })
+    return JSON.stringify(reply)
+  }
+  const result = await f.review({ deep: true, factId: item.id, factVersion: item.version })
+  assert.equal(result.error, '')
+  const resolved = (await f.snap()).facts[0]
+  assert.equal(resolved.status, 'active'); assert.equal(resolved.text, rule.text)
+  assert.equal(resolved.alternative, undefined); assert.equal(resolved.version, item.version + 1)
+})
+
+test('仅用户完整的长期偏好原话可以直接生效，带上下文的片段不行', async t => {
+  const f = await evidenceProject(t); await f.enable()
+  const text = '以后分析先给结论。'
+  f.append('preference', text)
+  f.append('example', '示例：\n以后展示完整记录。')
+  f.model.reply = p => [{ ...fact, category: 'preference', scope: '', key: `delivery.${p.rows.length}`,
+    title: '表达偏好', text: p.rows.at(-1).text, evidence: [p.rows.at(-1).ref] }]
+  await f.review()
+  const { facts } = await f.snap()
+  assert.equal(facts.find(f => f.text === text).verification.basis, 'user')
+  assert.equal(facts.find(f => f.text !== text).status, 'candidate')
+  assert.equal(f.requests.length, 2)
+})
+
+test('证据核对过程中不允许切换授权、改绑，取消后不提交且保留调用数', async t => {
+  const f = await evidenceProject(t); await f.enable(); observed(f)
+  const { promise, resolve } = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  f.model.reply = p => { if (p.mode === 'verify') { started.resolve(); return promise } return f.reply(p) }
+  await f.call('reviewNow'); await started.promise
+  await assert.rejects(f.call('setEvidence', { enabled: false }), /正在执行/)
+  await assert.rejects(f.call('setConnectors', { 'test.db': 'other' }), /停止/)
+  await f.call('cancelReview'); resolve('{"checks":[]}'); await f.wait()
+  const snap = await f.snap(); assert.equal(snap.facts.length, 0); assert.equal(snap.runtime.calls, 2)
+  assert.equal(snap.evidence, true); assert.equal(snap.runtime.pending, 1)
+})
 
 test('普通会话 → 自动召回 → 另一个会话纠正 → 原条更新；任务权限、历史和失效隔离', async t => {
   const { cwd, root, call, snap, append, create, ask, model, requests, migrate, review } = await setup(t)

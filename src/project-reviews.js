@@ -7,8 +7,9 @@ import { dueDay } from './jobs.js'
 import { workspaceFormat } from './schema.js'
 import { blockedDecisions, legacyBudget, migrationStatus, preservedFacts } from './migration.js'
 import { collectSources, sourceUnchanged } from './sources.js'
-import { applyFacts, listFacts } from './facts.js'
+import { applyFacts, listFacts, reviewTargets, recheckFact, expireFacts } from './facts.js'
 import { comparisons, digest, instruction, material, parseChanges } from './extract.js'
+import { currentEvidence, verificationBatch, verifyInstruction, resolveChecks } from './verification.js'
 
 const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0,10)
 const int = v => Number.isSafeInteger(v) && v >= 0
@@ -104,11 +105,15 @@ function fairOrder(sources, last) {
 
 async function run(ctx, record, options, signal, progress) {
   const cwd = record.workspace, ctl = ctx.sessionController, settings = settingsFor(record)
-  const { deep, full, local } = options
+  const { deep, full, local, factId } = options
+  const evidence = record.evidence === true
+  const policy = { evidence, connectors: record.connectors, revoked: record.revoked }
+  const scope = evidence ? digest(['observations-v1', record.evidenceRevision, policy]) : undefined
   const { state, commit } = load(cwd)
   const run = { at: Date.now(), deep: !!deep, full: !!full, local: !!local, calls: 0, added: 0, updated: 0, invalidated: 0,
-    merged: 0, rejected: 0, conflicts: 0, processed: 0, message: '扫描项目会话' }
+    merged: 0, rejected: 0, conflicts: 0, processed: 0, single: !!factId, verified: 0, expired: 0, message: '扫描项目会话' }
   const failed = new Set()
+  state.failed ??= 0
   let limited = false, error = ''
   function finish(message) {
     run.message = message
@@ -118,41 +123,73 @@ async function run(ctx, record, options, signal, progress) {
   }
   try {
     signal.throwIfAborted()
-    const batch = await abortable(collectSources(ctl, cwd, full ? {} : state.cursors, signal), signal)
+    const reset = full || (evidence && state.evidenceScope !== scope)
+    const batch = factId ? { sources: [], total: state.total } : await abortable(
+      collectSources(ctl, cwd, reset ? {} : state.cursors, signal, policy), signal)
     signal.throwIfAborted()
     const { total, running, unchanged, skipped, sources } = batch
-    Object.assign(state, { lastScanAt: Date.now(), total, running, unchanged, skipped, failed: batch.failed, processed: 0, pending: sources.length })
+    if (!factId) Object.assign(state, { lastScanAt: Date.now(), total, running, unchanged, skipped, failed: batch.failed, processed: 0, pending: sources.length })
+    if (evidence) {
+      run.expired = expireFacts(cwd, v => currentEvidence(cwd, v, policy), factId)
+      if (run.expired) state.lastChangeAt = Date.now()
+    }
     if (local) return finish(`本地扫描 ${total} 个会话，待分析 ${sources.length} 个分片，未调用模型`)
     if (!settings.provider || !settings.model || !int(settings.limit) || !settings.limit || settings.limit > 100) throw Error('请先配置可用的项目复盘模型和额度')
     const llm = ctx.get?.('llm')
     if (!llm?.stream) throw Error('DSH 复盘模型不可用')
     const decisions = blockedDecisions(cwd)
-    if (full && state.calls < settings.limit) { state.cursors = Object.create(null); state.comparisons = [] }
+    if (!factId && reset && state.calls < settings.limit) {
+      state.cursors = Object.create(null); state.comparisons = []; state.evidenceScope = scope
+    }
     const compared = new Set(state.comparisons)
+    const tried = new Set()
+    const remember = key => { compared.add(key); state.comparisons = [...compared].slice(-2000) }
+    async function ask(payload, prompt, label) {
+      signal.throwIfAborted()
+      rollDay(state)
+      if (state.calls >= settings.limit) { limited = true; return }
+      const usage = { inputTokens: 0, outputTokens: 0 }
+      const prefix = factId ? '单条重新分析' : `会话 ${total} 个 · 待处理 ${state.pending} 个分片`
+      progress(`${prefix} · ${label} · 今日调用 ${state.calls + 1}/${settings.limit}`)
+      state.calls++; run.calls++; state.lastModelAt = Date.now()
+      commit() // Even failed or cancelled requests consume the shared daily quota.
+      try {
+        const stop = AbortSignal.any([signal, AbortSignal.timeout(120000)])
+        return await streamReview(llm, settings, payload, stop, usage, prompt)
+      } finally {
+        state.inputTokens += usage.inputTokens; state.outputTokens += usage.outputTokens
+      }
+    }
+    async function verify(check) {
+      const raw = await ask(check.payload, verifyInstruction, '独立核对证据')
+      if (limited) return
+      resolveChecks(raw, check)
+      for (const { item } of check.checks) tried.add(digest([item.title, item.text, item.scope, check.payload.observations]))
+    }
+    function assertCurrent(items) {
+      if (!enabled(record) || items.some(i => !currentEvidence(cwd, i.verification, policy))) throw Error('复盘期间证据或项目已变化')
+    }
     async function processSource(source) {
       if (failed.has(source.id)) return
       signal.throwIfAborted()
       const input = source.input ?? material(cwd, source, deep)
       let proposal = { items: [], rejected: 0 }
       if (input.refs.size) {
-        rollDay(state)
-        if (state.calls >= settings.limit) { limited = true; return }
-        const usage = { inputTokens: 0, outputTokens: 0 }
-        progress(`会话 ${total} 个 · 待处理 ${state.pending} 个分片 · ${source.input ? '跨结论核对' : '提炼知识'} · 今日调用 ${state.calls + 1}/${settings.limit}`)
-        state.calls++; run.calls++; state.lastModelAt = Date.now(); state.lastSource = source.id
-        commit() // A failed, stalled or cancelled request still consumes the quota.
-        try {
-          const stop = AbortSignal.any([signal, AbortSignal.timeout(120000)])
-          const raw = await streamReview(llm, settings, input.payload, stop, usage, instruction)
-          proposal = parseChanges(raw, input, decisions)
-        } finally {
-          state.inputTokens += usage.inputTokens; state.outputTokens += usage.outputTokens
+        const raw = await ask(input.payload, instruction, source.input ? '跨结论核对' : '提炼知识')
+        if (limited) return
+        state.lastSource = source.id
+        proposal = parseChanges(raw, input, decisions)
+        if (evidence && !source.input) {
+          const check = verificationBatch(proposal.items, input.refs)
+          // At the quota boundary persist candidates; the deep queue can
+          // verify them later even with a limit of one call per day.
+          if (check) await verify(check)
         }
       }
       signal.throwIfAborted()
       if (!source.input && !await abortable(sourceUnchanged(ctl, cwd, source, signal), signal)) throw Error('复盘期间来源已变化')
       signal.throwIfAborted()
-      if (!enabled(record)) throw Error('知识库已切换')
+      assertCurrent(proposal.items)
       const checked = input.known ?? input.refs
       if (checked.size) {
         const facts = listFacts(cwd)
@@ -162,13 +199,14 @@ async function run(ctx, record, options, signal, progress) {
       // this source. An interrupted commit is replayable by evidence signature.
       if (proposal.items.length) {
         const counts = applyFacts(cwd, proposal.items, { id: source.id, cursor: digest(source.cursor), updatedAt: source.updatedAt })
+        run.verified += counts.verified
         for (const key of ['added','updated','merged','invalidated','conflicts']) run[key] += counts[key]
         if (counts.skipped < proposal.items.length) state.lastChangeAt = Date.now()
         run.rejected += counts.skipped
       }
       run.rejected += proposal.rejected
       if (source.input) {
-        compared.add(source.cursor); state.comparisons = [...compared].slice(-2000)
+        remember(source.cursor)
       } else {
         state.cursors[source.id] = source.cursor
         state.pending--; state.processed++; run.processed++
@@ -185,10 +223,76 @@ async function run(ctx, record, options, signal, progress) {
         if (limited || failed.size >= 3) break
       }
     }
-    await processAll(fairOrder(sources, state.lastSource ?? ''))
+    async function replenish() {
+      const targets = reviewTargets(cwd).filter(f => factId ? f.id === factId : !f.peer || f.id < f.peer)
+      if (!targets.length) return
+      // Bound historical reads. Rebuild projections from genuine events, never
+      // open a file path or run a command supplied by a model or knowledge file.
+      targets.sort((a, b) => a.id.localeCompare(b.id))
+      const next = targets.findIndex(f => f.id.localeCompare(state.lastChecked ?? '') > 0)
+      if (next > 0) targets.push(...targets.splice(0, next))
+      const group = targets.slice(0, 12), sessionIds = new Set()
+      const origins = f => [...new Set(f.sources.map(s => s.id).filter(id => !id.includes(':')))].slice(0, 4)
+      for (const f of group) for (const id of origins(f)) sessionIds.add(id)
+      if (!sessionIds.size) { if (!factId) state.lastChecked = group.at(-1).id; return }
+      const past = await abortable(collectSources(ctl, cwd, {}, signal, { ...policy, sessionIds, refresh: true }), signal)
+      const available = new Set(past.sources.map(s => s.id))
+      if (past.failed) { error = '部分来源不可用，下次重试'; state.failed += past.failed }
+      for (const f of group) {
+        signal.throwIfAborted()
+        if (!factId) state.lastChecked = f.id
+        if (origins(f).some(id => !available.has(id))) {
+          if (factId) error = '原会话缺失、仍在运行或不可读，未改写结论'
+          continue
+        }
+        if (factId && f.version !== options.factVersion + run.expired) throw Error('对比期间知识已变化')
+        const cited = new Set(f.sources.flatMap(s => s.evidence))
+        const linked = past.sources.filter(s => s.rows.some(r => cited.has(r.ref)))
+        const refs = new Map()
+        for (const s of linked) for (const r of s.rows) {
+          if (r.role === 'observation' || cited.has(r.ref)) refs.set(r.ref, r)
+        }
+        const items = [...new Set([f.text, f.alternative].filter(Boolean))].map(text => ({
+          text, title: f.title, scope: f.scope, category: f.category, op: 'update', targetId: f.id, evidence: [...refs.keys()],
+        }))
+        const check = verificationBatch(items, refs, f.status === 'conflict')
+        const key = digest([f.id, f.version, check?.payload, [...refs.values()].map(r => r.proof?.hash)])
+        if (check && (factId || !compared.has(key))) {
+          if (check.refs.size > 24 || check.payload.observations.reduce((n, r) => n + r.text.length, 0) > 9600) continue
+          if (items.length === 1 && tried.has(digest([f.title, f.text, f.scope, check.payload.observations]))) {
+            remember(key); continue
+          }
+          await verify(check)
+          if (limited) return
+        }
+        const supported = items.filter(i => i.verification)
+        if (!supported.length && (!check || compared.has(key))) continue
+        for (const s of new Map(linked.map(s => [s.id, s])).values()) {
+          if (!await abortable(sourceUnchanged(ctl, cwd, s, signal), signal)) throw Error('复盘期间来源已变化')
+        }
+        signal.throwIfAborted()
+        assertCurrent(supported)
+        if (supported.length === 1) {
+          const [chosen] = supported
+          const source = { id: `recheck:${f.id}`, cursor: key, updatedAt: f.sources[0].updatedAt,
+            evidence: chosen.evidence.slice(0, 32) }
+          if (!recheckFact(cwd, { ...chosen, id: f.id, version: f.version, source })) throw Error('对比期间知识已变化')
+          run.updated++; run.verified++; state.lastChangeAt = Date.now()
+        }
+        remember(key); commit()
+      }
+    }
+    if (!factId) await processAll(fairOrder(sources, state.lastSource ?? ''))
+    if (deep && evidence && !limited && (factId || !state.failed)) {
+      try { await replenish() } catch (e) {
+        signal.throwIfAborted(); state.failed++
+        error = /^(?:模型输出|复盘期间|对比期间)/u.test(e.message) ? e.message : '补证未完成，保留原结论并等待重试'
+      }
+    }
+    if (factId) return finish(limited ? '已达每日额度' : error || (run.verified ? '重新分析完成，证据支持结论' : '证据不足或仍有矛盾，保留当前状态'))
     if (deep && !limited && !state.failed) await processAll(comparisons(listFacts(cwd)).filter(s => !compared.has(s.cursor)))
     const reason = limited ? '已达每日额度' : error || (state.failed ? '部分来源读取失败' : run.calls ? '处理完成' : run.processed ? '材料已过滤，未调用模型' : '无新增可处理内容，未调用模型')
-    return finish(`${reason} · ${run.processed} 个分片，新增 ${run.added}，更新 ${run.updated}，合并 ${run.merged}，冲突 ${run.conflicts}，失效 ${run.invalidated}，跳过建议 ${run.rejected}`)
+    return finish(`${reason} · ${run.processed} 个分片，新增 ${run.added}，更新 ${run.updated}，验证通过 ${run.verified}，证据过期 ${run.expired}，合并 ${run.merged}，冲突 ${run.conflicts}，失效 ${run.invalidated}，跳过建议 ${run.rejected}`)
   } catch (e) {
     if (signal.aborted) finish('已取消，已完成的分片保留')
     else { state.failed = Math.max(1, state.failed || 0); finish('扫描或保存失败，未完成部分下次重试') }
@@ -212,6 +316,13 @@ export function projectReviews(ctx, config, lifetime) {
     const cwd = record.workspace
     if (status(cwd).running) throw Error('当前项目已有复盘正在执行')
     if (!enabled(record)) throw Error('请先确认启用工作区知识')
+    if (options.factId) {
+      const f = listFacts(cwd).find(f => f.id === options.factId)
+      if (!record.evidence || !f || f.version !== options.factVersion || f.userEdited ||
+          !(['candidate','conflict'].includes(f.status) || f.status === 'active' && !currentEvidence(cwd, f.verification, record))) {
+        throw Error('知识已变化或不可自动补证，请刷新后再试')
+      }
+    }
     const job = { running: true, stage: '扫描项目会话', controller: new AbortController() }
     const stop = AbortSignal.any([lifetime, job.controller.signal])
     jobs.set(cwd, job)

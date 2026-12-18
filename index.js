@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url'
+import { createHash, randomUUID } from 'node:crypto'
 import { pluginInfo } from './src/version.js'
 import { formats, workspaceFormat } from './src/schema.js'
 import { createSkillProvider } from './src/skill-provider.js'
@@ -22,11 +23,27 @@ import { migrationStatus, migrateWorkspace, restoreWorkspace } from './src/migra
 import { enabled, projectReviews, runtimeInfo, importPreserved } from './src/project-reviews.js'
 import { registerRecall, recallStats } from './src/recall.js'
 import { actionFact, factHistory, listFacts } from './src/facts.js'
+import { currentEvidence } from './src/verification.js'
 
 export const name = 'opc-workbench'
 // Only expose editable/display fields. The evidence index stays on the Host.
-function publicFact({ id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited }) {
-  return { id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited }
+function publicFact({ id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited, verification }) {
+  const result = { id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited }
+  if (verification) {
+    const { at, basis, summary, proofs } = verification
+    result.verification = { at, basis, summary, proofs: proofs.map(({ kind, label, scope, at }) => ({ kind, label, scope, at })) }
+  }
+  return result
+}
+
+function projectFacts(record) {
+  return listFacts(record.workspace).map(f => {
+    const view = publicFact(f)
+    if (f.status === 'active' && !currentEvidence(record.workspace, f.verification, record)) {
+      view.status = 'candidate'; view.stale = true
+    }
+    return view
+  })
 }
 
 export const inject = [
@@ -97,7 +114,10 @@ export function createWorkbench(ctx, root = defaultRoot) {
   const reviews = createReviews({ ctx, root, signal, write: knowledgeWrite,
     maintain: (cwd, stop) => knowledgeMutation(cwd, 'evolve', [], stop) })
   const projects = projectReviews(ctx, config, signal)
-  const refreshRecall = registerRecall(ctx, cwd => !!cwd && !signal.aborted && enabled(config.get(cwd)))
+  const refreshRecall = registerRecall(ctx, cwd => !!cwd && !signal.aborted && enabled(config.get(cwd)), cwd => {
+    const record = config.get(cwd)
+    return { evidence: record?.evidence === true, connectors: record?.connectors, revoked: record?.revoked }
+  })
   const scheduler = cwd => workspaceFormat(cwd) === 2 ? projects : reviews
   function requireProject(record) {
     if (!enabled(record)) throw Error('请先确认启用工作区知识或恢复未完成的迁移')
@@ -118,7 +138,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       if (restore) refreshRecall.flush(cwd)
       const result = restore ? restoreWorkspace(cwd) : migrateWorkspace(cwd)
       if (!restore) importPreserved(cwd)
-      config.save({ knowledgeV2: !restore, lastDay: '', lastDeepDay: '', lastEvolution: null, deepRetry: null })
+      config.save({ knowledgeV2: !restore, evidence: false, lastDay: '', lastDeepDay: '', lastEvolution: null, deepRetry: null })
       projects.wake(cwd)
       return result
     })
@@ -224,7 +244,8 @@ export function createWorkbench(ctx, root = defaultRoot) {
         if (workspaceSchema === 2) {
           if (migration.ready && record.knowledgeV2 !== true) Object.assign(migration, { ready: false, needsConsent: true })
           if (migration.ready) {
-            v2.facts = listFacts(workspace).map(publicFact)
+            v2.evidence = record.evidence === true
+            v2.facts = projectFacts(record)
             v2.runtime = runtimeInfo(record)
             v2.runtime.lastChangeAt = Math.max(v2.runtime.lastChangeAt, v2.facts[0]?.updatedAt ?? 0)
             v2.usage = recallStats(workspace)
@@ -294,6 +315,16 @@ export function createWorkbench(ctx, root = defaultRoot) {
     },
     migrateKnowledge: args => transition(args, false),
     restoreKnowledge: args => transition(args, true),
+    setEvidence: args => mutation(record => {
+      const cwd = requireProject(record)
+      if (args?.enabled && (!args.expectedSettings || typeof args.expectedDaily !== 'boolean')) throw Error('请确认当前复盘模型和日程')
+      checkSettings(record, args)
+      if (typeof args?.enabled !== 'boolean') throw Error('请确认复盘证据范围')
+      if (projects.status(cwd).running) throw Error('复盘正在执行，请先取消或等待完成')
+      if (record.evidence !== args.enabled) config.save({ evidence: args.enabled, evidenceRevision: randomUUID(), deepRetry: null })
+      projects.wake(cwd)
+      return { ok: true, enabled: args.enabled }
+    }),
     factAction: args => guardedQueue(writes, record => {
       if (args?.action === 'merge' && !Number.isSafeInteger(args.targetVersion)) throw Error('合并须核对目标版本')
       const { ok, fact } = actionFact(requireProject(record), args)
@@ -325,9 +356,17 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
     setConnectors: (value) => {
       if (value === null || typeof value !== 'object') throw Error('请选择连接器')
-      return mutation(() => {
+      return mutation(record => {
         const normalized = normalizeConnectors(value)
-        config.save({ connectors: normalized })
+        if (record.evidence && projects.status(record.workspace).running) throw Error('请先停止证据复盘再切换连接器')
+        // A historical call carries the server name, not its environment. Once
+        // unbound, it must never be relabelled as evidence in a different slot.
+        const now = Date.now()
+        const revoked = Object.fromEntries(Object.entries(record.revoked ?? {}).filter(([, at]) => now - at < 7 * 86400000))
+        for (const [slot, name] of Object.entries(record.connectors ?? {})) {
+          if (normalized[slot] !== name) revoked[createHash('sha256').update(name).digest('hex')] = now
+        }
+        config.save({ connectors: normalized, revoked })
         return { ok: true, connectors: normalized, message: '已保存，新会话立即采用。点击「更新 AGENTS.md」同步文档。' }
       })
     },
@@ -342,7 +381,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       mutation(async record => ({ ok: true, outcome: await writeAgentsMd(record, signal) })),
 
     getIndex: (_, record) => workspaceFormat(record.workspace) === 2
-      ? { ok: true, text: listFacts(requireProject(record)).filter(f => ['candidate','active'].includes(f.status)).map(f => `${f.title} · ${f.scope} · ${f.status}`).join('\n') }
+      ? { ok: true, text: projectFacts({ ...record, workspace: requireProject(record) }).filter(f => !f.stale && ['candidate','active'].includes(f.status)).map(f => `${f.title} · ${f.scope} · ${f.status}`).join('\n') }
       : knowledgeRead(record.workspace, 'index', [], signal),
     getAgentsMd: (_, record) => getAgentsMd(record.workspace),
 
@@ -376,6 +415,11 @@ export function createWorkbench(ctx, root = defaultRoot) {
       checkSettings(record, args)
       if (workspaceFormat(record.workspace) === 2) {
         if (!settingsFor(record).model) throw Error('请先选择可用的 DSH 复盘模型')
+        if (args?.factId !== undefined) {
+          if (!record.evidence || !args.deep || args.full || typeof args.factId !== 'string' || !args.factId ||
+              !Number.isSafeInteger(args.factVersion)) throw Error('请先启用证据复盘并核对知识版本')
+          return projects.start(record, { deep: true, factId: args.factId, factVersion: args.factVersion })
+        }
         if (args?.deep && record.deepRetry && !projects.status(record.workspace).running) config.save({ deepRetry: null })
         return projects.start(record, { deep: args?.deep === true, full: args?.full === true })
       }

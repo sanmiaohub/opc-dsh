@@ -4,6 +4,7 @@ import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { scheduler } from 'node:timers/promises'
 import { sensitive } from './engine.js'
+import { observeTurn } from './observations.js'
 
 const archives = {
   iterations: ['requirements.md', 'design.md', 'dev-log.md', 'deploy.md', 'close.md', 'evidence.md', 'conclusion.md'],
@@ -32,8 +33,10 @@ function checkpoints(signal) {
 async function chunks(id, kind, entries, snapshot, checkpoint) {
   const result = []
   let size = 0, block
-  for (const { seq, role, text, time, start } of entries) {
+  for (const { seq, role, text, time, start, observations } of entries) {
     const archive = kind === 'archive'
+    const extra = observations?.reduce((n, row) => n + row.text.length, 0) ?? 0
+    let attached = false
     let line = 1
     for (let i = 0; i < start; i++) if (text[i] === '\n') line++
     let pos = start
@@ -48,14 +51,24 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
         const value = text.slice(from, pos).trim()
         if (!value) continue
         const ref = archive ? `${id}#L${line}:${from}` : `${id}#${role}:seq-${seq}${from ? ':' + from : ''}`
-        if (!block || block.rows.length >= 40 || size + value.length > 6400) {
+        if (!block || block.rows.length + (attached ? 0 : observations?.length ?? 0) >= 40 ||
+            size + value.length + (attached ? 0 : extra) > 6400 ||
+            (observations && !attached && block.rows.some(row => row.role !== 'user'))) {
           await checkpoint()
           block = { id, kind, cursor: { ...snapshot }, rows: [], updatedAt: time }
           result.push(block)
           size = 0
+          attached = false
+        }
+        if (observations && !attached) {
+          block.rows.push(...observations)
+          size += extra
+          attached = true
         }
         size += value.length
-        block.rows.push({ ref, role, text: value })
+        const row = { ref, role, text: value }
+        if (role === 'user' && !from && pos === text.length && value === text.trim()) row.complete = true
+        block.rows.push(row)
         block.updatedAt = time
         if (!archive) block.cursor.seq = seq
         block.cursor.offset = archive || pos < text.length ? pos : 0
@@ -63,7 +76,11 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
       pos = end + 1
       line++
     }
+    // Never let the following turn borrow evidence. Reattach this answer's
+    // bounded evidence on each continuation, even after a budgeted restart.
+    if (attached) block = undefined
   }
+  block = result.at(-1)
   if (block) {
     // Ignore trailing whitespace/non-message events only once the last block is committed.
     if (kind === 'session') Object.assign(block.cursor, { seq: snapshot.cut, offset: 0 })
@@ -93,7 +110,7 @@ async function historyPage(controller, sessionId, signal, options) {
   return { records: page.records, more: page.hasMore, cut }
 }
 
-async function sessionChunks(controller, row, previous, signal, checkpoint) {
+async function sessionChunks(controller, row, previous, signal, checkpoint, options) {
   const id = row.sessionId, listedAt = stamp(row.updatedAt)
   // updatedAt only tracks prompt recency. Only a live sequenced projection has an authoritative seq.
   const done = natural(previous?.seq) && previous.offset === 0 && previous.cut === previous.seq
@@ -103,24 +120,30 @@ async function sessionChunks(controller, row, previous, signal, checkpoint) {
   const { cut } = page, entries = []
   const resume = natural(previous?.seq) && natural(previous.offset) && natural(previous.cut) && previous.seq <= previous.cut && previous.cut <= cut
   let beforeSeq = Infinity, aborted = false
-  // History is paged backwards at a pinned durable cut. Discard tool payloads before reading the next page.
+  const observer = options.evidence === true ? observeTurn(row.cwd, id, options) : null
+  // History is paged backwards at a pinned durable cut. On a partial answer
+  // re-read only the same turn's tools before the cursor, not the old text.
   pages: while (true) {
     for (let i = page.records.length - 1; i >= 0; i--) {
       const event = page.records[i]?.event, seq = event?.seq
       if (!natural(seq) || seq >= beforeSeq || seq > cut) throw Error('会话分页未前进')
       beforeSeq = seq
-      if (resume && (seq < previous.seq || (seq === previous.seq && !previous.offset))) break pages
+      const past = resume && (seq < previous.seq || (seq === previous.seq && !previous.offset))
+      if (past && !observer?.active) break pages
       // An ordinary restore also emits end-seed; only the tagged marker delimits a fork's inherited history.
       if (event.type === 'session/end-seed' && event.data?.inherited === true) break pages
       if (event.type === 'turn/end') aborted = !!event.data?.reason?.kind && event.data.reason.kind !== 'completed'
       if (event.type === 'turn/start') aborted = false
       if (aborted) continue
-      const item = message(event)
-      if (item) entries.push({ ...item, seq, time: stamp(event.time) || listedAt,
-        start: resume && seq === previous.seq ? previous.offset : 0 })
-      if (resume && seq === previous.seq) break pages
+      const item = !past && message(event)
+      const entry = item && { ...item, seq, time: stamp(event.time) || listedAt,
+        start: resume && seq === previous.seq ? previous.offset : 0 }
+      if (entry) entries.push(entry)
+      observer?.visit(event, entry)
+      if (observer && event.type === 'tool/call') await checkpoint()
+      if (resume && seq <= previous.seq && !observer?.active) break pages
     }
-    if (!page.more || (resume && !previous.offset && beforeSeq === previous.seq + 1)) break
+    if (!page.more || (resume && !previous.offset && beforeSeq === previous.seq + 1 && !observer?.active)) break
     await checkpoint()
     page = await historyPage(controller, id, signal, { beforeSeq, throughSeq: cut })
   }
@@ -178,7 +201,7 @@ async function collectArchives(cwd, cursors, signal, result, checkpoint) {
   }
 }
 
-export async function collectSources(controller, cwd, cursors = {}, signal = new AbortController().signal) {
+export async function collectSources(controller, cwd, cursors = {}, signal = new AbortController().signal, options = {}) {
   signal.throwIfAborted()
   if (realpathSync(cwd) !== cwd) throw Error('工作空间路径已变化')
   const result = { sources: [], total: 0, unchanged: 0, running: 0, skipped: 0, failed: 0 }
@@ -186,19 +209,19 @@ export async function collectSources(controller, cwd, cursors = {}, signal = new
   const { items } = await controller.list({}, signal) // An unavailable list must not look like empty history.
   signal.throwIfAborted()
   for (const row of items) {
-    if (!eligible(row, cwd)) continue
+    if (!eligible(row, cwd) || (options.sessionIds && !options.sessionIds.has(row.sessionId))) continue
     await checkpoint()
     result.total++
     if (row.running) { result.running++; continue }
     if (row.formatStatus === 'migration-required') { result.skipped++; continue }
     try {
       const previous = Object.hasOwn(cursors, row.sessionId) ? cursors[row.sessionId] : undefined
-      const blocks = await sessionChunks(controller, row, previous, signal, checkpoint)
+      const blocks = await sessionChunks(controller, row, previous, signal, checkpoint, options)
       if (!blocks.length) previous ? result.unchanged++ : result.skipped++
       for (const block of blocks) result.sources.push(block)
     } catch { signal.throwIfAborted(); result.failed++ }
   }
-  await collectArchives(cwd, cursors, signal, result, checkpoint)
+  if (!options.sessionIds) await collectArchives(cwd, cursors, signal, result, checkpoint)
   signal.throwIfAborted()
   return result
 }
