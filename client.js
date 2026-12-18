@@ -111,15 +111,38 @@ function opcClient(send) {
     if (method === 'setDaily') return { enabled: value, expectedSettings }
     return { ...value, expectedSettings, expectedDaily: snap.daily }
   }
+  function rebuildPlan(snap, drafts, t) {
+    const { settings, job } = snap.evolution
+    const { facts, runtime, evidence, rebuildRevision } = snap.v2
+    const reason = drafts ? t('请先保存或放弃知识草稿。','Save or discard knowledge drafts first.') :
+      job?.running ? t('请等待当前复盘结束。','Wait for the running review to finish.') :
+      !settings.model ? t('请先保存复盘模型。','Save a review model first.') :
+      runtime.calls >= settings.limit ? t('已达每日额度，额度恢复后才能清空重建。','Daily limit reached. Rebuild when the budget resets.') :
+      !rebuildRevision ? t('请刷新工作台。','Refresh the workbench.') : ''
+    if (reason) return { reason }
+    const manual = facts.filter(f => f.userEdited).length
+    const scope = t(`备份后清空 ${facts.length} 条知识（含 ${manual} 条人工编辑）、历史版本、来源索引、${runtime.runs.length} 条复盘记录、进度和召回统计。保留原始会话、归档、代码、配置和当日已用额度。`,
+      `Back up and clear ${facts.length} entries (including ${manual} manually edited), versions, sources, ${runtime.runs.length} reviews, progress and recall counts. Keep chats, archives, code, settings and today's usage.`)
+    const cost = `${settings.provider} / ${settings.model} · ${t('今日已用','Used today')} ${runtime.calls}/${settings.limit}`
+    return { scope, cost, evidence: evidence ? evidenceNotice(t) : t('证据验证未开启。','Evidence verification is off.'),
+      args: reviewArgs(snap, 'rebuildKnowledge', { confirm: true, revision: rebuildRevision }) }
+  }
+  function syncSummary(last, t) {
+    const { updated, unchanged, skipped, failed, stopped } = last
+    return [last.scheduled ? t('自动同步','Automatic') : t('手动同步','Manual'),
+      t(`更新 ${updated}`, `${updated} updated`), t(`已是最新 ${unchanged}`, `${unchanged} unchanged`),
+      skipped && t(`跳过 ${skipped}`, `${skipped} skipped`), failed && t(`失败 ${failed}`, `${failed} failed`),
+      stopped && t(`未执行 ${stopped}`, `${stopped} not run`)].filter(Boolean).join(' · ')
+  }
   // Schedule the next read only after the previous one settled. Never retry a mutation.
-  function watchReview(workspace, update, fail, clock) {
+  function watchReview(workspace, update, fail, clock, method = 'reviewStatus') {
     const ctrl = new AbortController()
     const { signal } = ctrl
     let timer
     let failures = 0
     async function read() {
       try {
-        const job = await call('reviewStatus', undefined, workspace, signal)
+        const job = await call(method, undefined, workspace, signal)
         if (signal.aborted) return
         failures = 0
         update(job)
@@ -135,7 +158,7 @@ function opcClient(send) {
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
   return { call, repoArgs, latest, related, candidates, filterLibrary, filterFacts, factArgs, currentFact, knowledgeMode, migrationPlan,
-    evidenceNotice, evidenceConsent, verificationInfo, reviewFactArgs, draftEntries, settingsArgs, reviewArgs, watchReview }
+    evidenceNotice, evidenceConsent, verificationInfo, reviewFactArgs, draftEntries, settingsArgs, reviewArgs, rebuildPlan, watchReview, syncSummary }
 }
 
 if (typeof window !== 'undefined') window.__ModuleLoader__.load({
@@ -144,7 +167,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
     const { call, repoArgs, latest, related, candidates, filterLibrary, filterFacts, factArgs, currentFact, knowledgeMode, migrationPlan,
-      evidenceNotice, evidenceConsent, verificationInfo, reviewFactArgs, draftEntries, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
+      evidenceNotice, evidenceConsent, verificationInfo, reviewFactArgs, draftEntries, settingsArgs, reviewArgs, rebuildPlan, watchReview, syncSummary } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
 .opc-dsh * {box-sizing:border-box;min-width:0}
@@ -623,7 +646,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         h('section', { className: 'card panel' }, split(title(t('知识库','Knowledge')), row(
           btn(t('立即整理', 'Consolidate'), () => run(t('整理知识', 'Consolidate'), 'consolidateNow', undefined, out => {
             setIndex(null); ui.notify(out?.message || t('已整理', 'Consolidated'))
-          }), blocked),
+          }), blocked || snap.sync?.running),
           btn(index === null ? t('查看索引', 'View index') : t('收起索引', 'Hide index'), () => index !== null ? setIndex(null) :
             run(t('读取索引', 'Read index'), 'getIndex', undefined, out => setIndex(out.text || t('暂无内容','Empty index'))), blocked))),
           h('div', { className: 'stats' }, ...[['cases',t('案例','Cases')],['playbooks',t('手册','Playbooks')],['skills',t('领域技能','Domain skills')],['stale',t('过期','Stale')]].map(([key,label]) =>
@@ -652,7 +675,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       if (!migration || !snap.configured) return null
       const { ready, version, counts = {}, canRestore, warning } = migration
       const { settings, job = {} } = snap.evolution
-      const disabled = blocked || job.running
+      const disabled = blocked || job.running || snap.sync?.running
       const restore = t('恢复迁移前备份','Restore pre-migration backup')
       const revert = canRestore && btn(restore, () => {
         if (!window.confirm(`${root}\n${t('将恢复迁移前的资料及旧版任务复盘范围。V2 的后续修改与未保存草稿将不再可用，已发生的模型费用无法撤销。确认恢复？',
@@ -760,7 +783,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
               const { provider, model } = recheck.expectedSettings
               if (!window.confirm(`${ui.root}\n${title} · v${version}\n${provider} / ${model}\n${t('仅重新分析此条，使用已保存的模型并占用复盘额度。证据不足时不会自动生效。继续吗？','Reanalyze this entry using the saved model and review budget? It will not be activated without sufficient evidence.')}`)) return
               run(reanalyze, 'reviewNow', recheck, onStarted)
-            }, blocked), btn(t('纠正','Correct'), () => setEdit({ title, original: text, text, version }), blocked),
+            }, blocked || snap.sync?.running), btn(t('纠正','Correct'), () => setEdit({ title, original: text, text, version }), blocked),
               btn(t('合并','Merge'), () => { setSelected(''); setQuery(''); setMerge(true) }, blocked),
               action('invalidate', t('标记失效','Invalidate'), t('失效后将停止正常召回。确认继续？','Stop recalling this entry?')))))
     }
@@ -845,12 +868,50 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             'Off by default. Enable to use project code and prior read-only results to verify conclusions. This switch saves independently and uses the saved model and schedule.')))
     }
 
+    function RepoSync({ ui, snap, error }) {
+      const { t, btn, toggle, run, blocked, root } = ui
+      const { enabled, revision, running, last, current, done, total, stopping } = snap.sync
+      const count = snap.repos.length, reviewing = snap.evolution.job?.running
+      const schedule = t('每日自动同步生产代码', 'Sync production code daily')
+      const manual = t('立即同步全部', 'Sync all now')
+      const scope = t(`本项目已关联 ${count} 个仓库。仅快进当前已检出的生产分支，不切换分支、不覆盖未提交改动。`,
+        `${count} repositories linked. Only checked-out production branches are fast-forwarded. No branch switching or overwriting local changes.`)
+      const timing = t('北京时间每天 01:30，DSH 运行时执行。当天错过会补跑，切换项目不影响已开启的同步。不消耗模型额度。',
+        'Daily at 01:30 Beijing time while DSH runs. Missed runs catch up the same day, even after switching projects. No model usage.')
+      return inset(
+        split(toggle(schedule, enabled, on => {
+          if (on && !window.confirm([root, scope, timing, t('也会同步今后关联的仓库。若已过 01:30，可能立即补跑。确认开启？',
+            'Future linked repositories are included. A run may start shortly if past 01:30. Enable?')].join('\n\n'))) return
+          run(schedule, 'setAutoSync', { enabled: on, revision }, () => ui.notify(on ? t('已开启自动同步','Daily sync enabled') : t('已关闭自动同步','Daily sync disabled')))
+        }, timing, blocked || running || (!count && !enabled)),
+        running ? btn(stopping ? t('正在停止…','Stopping…') : t('当前仓库完成后停止','Stop after current repository'),
+          () => run(t('停止同步','Stop sync'), 'stopSync'), blocked || stopping) :
+          btn(manual, () => {
+            if (window.confirm(`${root}\n\n${scope}\n\n${t('立即同步全部生产分支？','Sync all production branches now?')}`)) run(manual, 'syncRepos', { revision })
+          }, blocked || !count || reviewing, true)),
+        muted(timing),
+        reviewing && muted(t('当前复盘结束后再同步代码。','Wait for the current review to finish before syncing.')),
+        running && h('div', { role: 'status' }, split(strong(`${done}/${total} · ${current}`), h('progress', { value: done, max: total, 'aria-label': manual }))),
+        error && h('p', { role: 'alert', className: 'bad' }, error),
+        split(last ? h('span', { className: last.skipped || last.failed || last.stopped ? 'bad' : 'muted' },
+          `${date(last.at)} · ${syncSummary(last, t)}`) : muted(t('尚无批量同步记录','No batch sync yet')),
+        btn(t('刷新状态','Refresh status'), () => run(t('刷新仓库','Refresh repositories'), 'snapshot'), blocked, 'light')))
+    }
+
     function WorkspaceReviews({ ui, snap, modelSettings, progress, draft }) {
       const { t, btn, blocked, run } = ui
       const { job = {}, settings } = snap.evolution
       const { runtime: r = {} } = snap.v2
       const scan = r.lastScanAt ? r : {}
-      const locked = blocked || job.running
+      const locked = blocked || job.running || snap.sync?.running
+      const plan = rebuildPlan(snap, ui.edits.size, t)
+      const rebuild = t('清空并重建知识库','Clear and rebuild knowledge')
+      function confirmRebuild() {
+        if (!plan.args || !window.confirm([ui.root, plan.scope, plan.cost, modelNotice(t), plan.evidence,
+          t('将立即从历史分批重建，可能重复计费。继续？','Rebuild from history now in batches? This may incur repeat charges.')].join('\n\n'))) return
+        if (!window.confirm(`${ui.root}\n${t('确认清空并重建？人工编辑不会自动恢复，取消复盘也不会还原备份。','Confirm clearing and rebuilding? Manual edits will not return automatically. Cancelling the review will not restore the backup.')}`)) return
+        run(rebuild, 'rebuildKnowledge', plan.args)
+      }
       const review = (label, deep, full = false) => btn(label, () => {
         if (full && !window.confirm(`${ui.root}\n${settings.provider} / ${settings.model}\n${modelNotice(t)}\n${snap.v2.evidence ? evidenceNotice(t) : ''}\n${t('将重置处理进度，已处理的分片也会重新计费，仍受每日调用上限约束。确认重新分析全部历史？','Reset progress and reprocess all history? Previously processed chunks can be billed again. The daily limit still applies.')}`)) return
         const args = reviewArgs(snap, 'reviewNow', deep)
@@ -876,6 +937,13 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           row(review(t('增量复盘','Incremental review'), false), review(t('深度复盘','Deep review'), true),
             btn(t('扫描待办（不调用模型）','Scan backlog (local only)'), () => run(t('扫描待办','Scan backlog'), 'consolidateNow'), locked),
             review(t('重新分析全部历史','Reprocess all history'), true, true)), progress),
+        h('section', { className: 'card panel' },
+          split(title(t('重建知识库','Rebuild knowledge')), btn(rebuild, confirmRebuild, locked || !!plan.reason, 'bad')),
+          muted(t('「重新分析全部历史」保留现有知识。清空重建会先在本地备份，再移除全部知识（含人工编辑）、复盘记录和统计，按已保存的设置从原始会话和归档重新生成。',
+            'Reprocessing keeps existing knowledge. Rebuilding saves a local backup, clears all entries including manual edits, reviews and counters, then starts over from chats and archives using saved settings.')),
+          muted(t('中断或额度用尽后，用「增量复盘」继续，无需再次清空。','After interruption or quota exhaustion, resume with Incremental review. Do not clear again.')),
+          plan.reason && muted(plan.reason),
+          r.lastBackup && muted(`${t('最近重建备份（项目内）','Latest backup in project')}: ${r.lastBackup}`)),
         h(Migration, { ui, snap, modelSettings }),
         h('section', { className: 'section' }, h('div', { className: 'section-head' }, title(t('复盘历史','Review history'))), h(RunList, { t, runs: r.runs })))
     }
@@ -1024,6 +1092,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const [cancelling, setCancelling] = useState(false)
         const [pollError, setPollError] = useState(null)
         const [pollTick, setPollTick] = useState(0)
+        const [syncError, setSyncError] = useState('')
         const [resultsFor, setResultsFor] = useState('')
         const [count, setCount] = useState(6)
         const [session, setSession] = useState('')
@@ -1082,7 +1151,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             setEdits(new Map()); setReviewId(''); setPinned(''); setPendingOnly(false)
           }
           setAgents(null)
-          if (next.evolution?.job?.running) setPollTick(tick => tick + 1)
+          if (next.evolution?.job?.running || next.sync?.running) setPollTick(tick => tick + 1)
           setSnap(next)
         }
         useEffect(() => {
@@ -1094,6 +1163,39 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         useEffect(() => {
           if (tab === 'reviews' || tab === 'library') run(t('刷新项目资料','Refreshing project data'), 'snapshot')
         }, [tab])
+        useEffect(() => {
+          setSyncError('')
+          if (!snap?.sync?.running) return
+          return watchReview(root, next => {
+            setSyncError('')
+            setSnap(prev => prev.workspace !== root ? prev : { ...prev, sync: next })
+            if (!next.running) setResultsFor(root)
+          }, (err, delay) => setSyncError(delay ? err.message : t('同步状态未知，请刷新状态。','Sync status unknown. Refresh to check.')), window, 'syncStatus')
+        }, [root, snap?.sync?.running, pollTick, lang])
+        // Detect scheduled starts and short batches without repeatedly scanning all checkouts.
+        useEffect(() => {
+          const current = snap?.sync
+          if (!current || current.running || !snap.configured || tab !== 'settings') return
+          const ctrl = new AbortController()
+          let reading = false
+          async function probe() {
+            if (reading || document.hidden || lock.current) return
+            reading = true
+            try {
+              const next = await call('syncStatus', undefined, root, ctrl.signal)
+              if (ctrl.signal.aborted || lock.current) return
+              setSyncError('')
+              if (current.revision !== next.revision || current.last?.id !== next.last?.id) setResultsFor(root)
+              else if (next.running || next.error !== current.error) setSnap(prev => prev.sync === current ? { ...prev, sync: next } : prev)
+            } catch (err) {
+              if (!ctrl.signal.aborted) setSyncError(err.message)
+            } finally { reading = false }
+          }
+          probe()
+          const timer = current.enabled && window.setInterval(probe, 15000)
+          document.addEventListener('visibilitychange', probe, { signal: ctrl.signal })
+          return () => { ctrl.abort(); if (timer) window.clearInterval(timer) }
+        }, [tab, root, snap?.sync])
         useEffect(() => {
           if (tab !== 'settings' || !snap) return
           const frame = viewport.current
@@ -1130,7 +1232,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         useEffect(() => {
           if (!resultsFor || busy || lock.current) return
           setResultsFor('')
-          if (resultsFor === root) run(t('读取复盘结果','Loading review results'), 'snapshot')
+          if (resultsFor === root) run(t('读取项目结果','Loading project results'), 'snapshot')
         }, [resultsFor, root, busy])
         // Cancellation must stay available even if a repository operation is pending.
         async function cancelReview() {
@@ -1147,13 +1249,28 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         async function run(label, method, args, after) {
           if (lock.current) return
           lock.current = true; setBusy(label); setNotice(null)
-          let completed = false
+          let completed = false, rebuildResult = ''
           try {
             if (method !== 'snapshot') {
               const out = await call(method, args, root)
               if (!alive.current) return
               completed = true
-              if (after) after(out)
+              if (method === 'syncRepos' || method === 'stopSync') {
+                setSnap(prev => prev.workspace === root ? { ...prev, sync: out } : prev)
+                if (out.running) return
+              }
+              if (method === 'rebuildKnowledge') {
+                const status = out.running ? t('已备份并启动重建。','Backup saved and rebuild started.') :
+                  t('已清空，但未能启动重建。请刷新后运行增量复盘。','Cleared but could not start rebuilding. Refresh and run an incremental review.')
+                rebuildResult = `${status} ${t('备份','Backup')}: ${out.backup}`
+                notify(rebuildResult, !out.running)
+                // Drop stale knowledge immediately, even if the subsequent snapshot fails.
+                setSnap(prev => prev.workspace !== root ? prev : { ...prev,
+                  evolution: { ...prev.evolution, job: out },
+                  v2: { ...prev.v2, facts: [], usage: {}, rebuildRevision: null,
+                    runtime: { calls: out.calls, runs: [], lastBackup: out.backup } } })
+                if (out.running) return
+              } else if (after) after(out)
               else notify(out?.message || `${label} · ${t('完成', 'Done')}`)
               if (method === 'getAgentsMd' || method === 'getIndex' || method === 'factHistory') return
               if ((method === 'reviewNow' || method === 'cancelReview') && out.running) {
@@ -1163,7 +1280,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             }
             await refresh(undefined)
           } catch (err) {
-            if (alive.current) notify(`${completed ? t('操作已提交，刷新失败，请刷新核对：', 'Submitted. Refresh to verify: ') : ''}${err.message}`, true)
+            if (alive.current) notify(`${rebuildResult ? rebuildResult + ' · ' : ''}${completed ? t('操作已提交，刷新失败，请刷新核对：', 'Submitted. Refresh to verify: ') : ''}${err.message}`, true)
           } finally { lock.current = false; if (alive.current) setBusy('') }
         }
         const project = root.split(/[\\/]/).filter(Boolean).at(-1) || root || t('产研工作台', 'OPC workbench')
@@ -1233,7 +1350,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         }
         const start = (method, label, glyph) => h('button', { type: 'button', className: method === 'newAnalysis' ? 'main' : 'secondary', disabled: !!busy || blocked || !input.trim(),
           onClick: () => run(label, method, input.trim(), out => { created(out); setInput('') }) }, icon(glyph, 16), label)
-        const progress = job.running ? h('div', { className: 'inset', role: 'status' },
+        const progress = snap.sync?.running ? muted(t('生产代码同步中，完成后可复盘。','Production sync running. Reviews can start once it finishes.')) : job.running ? h('div', { className: 'inset', role: 'status' },
           pollError ? split(h('span', { className: 'bad' }, `${pollError.message} · ${pollError.delay ? t('复盘状态读取失败，正在重试…','Unable to read status. Retrying…') : t('复盘状态未知，请重试','Review status unknown. Please retry.')}`),
             btn(t('刷新状态','Refresh status'), () => setPollTick(tick => tick + 1))) :
             split(h('span', null, job.stage || t('正在复盘', 'Reviewing')), h('progress', { 'aria-label': job.stage || t('正在复盘', 'Reviewing') })),
@@ -1274,7 +1391,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           if (v2) return wrap(h(WorkspaceReviews, { snap, ui, modelSettings, progress, draft }))
           const review = (deep, label) => btn(label, () => run(label, 'reviewNow', reviewArgs(snap, 'reviewNow', deep), () => {
             setPinned(''); setReviewId(''); setPendingOnly(false)
-          }), blocked || job.running || !settings.model, !deep)
+          }), blocked || job.running || snap.sync?.running || !settings.model, !deep)
           const selected = history.find(r => r.id === pinned)
           const records = pendingOnly ? history.filter(r => r.changes.some(c => c.status === 'pending')) :
             selected ? [selected, ...history.filter(r => r !== selected)] : history
@@ -1320,16 +1437,19 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             progress)),
           setting('repos', h('section', { className: 'card panel' },
             h('h2', null, icon('repo', 20), t('代码仓库', 'Repositories')),
+            snap.sync && h(RepoSync, { ui, snap, error: syncError || snap.sync.error }),
             h('div', { className: 'repo-fields' }, field(t('SSH 仓库地址', 'SSH repository URL'), url, setUrl, 'git@host:group/repo.git'),
               field(t('生产分支', 'Production'), prod, setProd, 'prod'), field(t('测试分支', 'Test'), test, setTest, 'test'),
-              btn(t('拉取', 'Pull'), () => pull({ url, prodBranch: prod, testBranch: test }), blocked || !url.trim() || !prod.trim() || !test.trim(), true)),
+              btn(t('拉取', 'Pull'), () => pull({ url, prodBranch: prod, testBranch: test }), blocked || snap.sync?.running || !url.trim() || !prod.trim() || !test.trim(), true)),
             h('p', null, t('先检查两个远程分支，仅拉取生产分支。移除只取消关联，不删除本地目录。', 'Checks both branches, then pulls production only. Removing a repository keeps the local checkout.')),
             snap.repos.length === 0 && h('p', { className: 'muted' }, t('尚未关联仓库。', 'No linked repositories yet.')),
             ...snap.repos.map(repo => h('div', { key: repo.url, className: 'repo-item' },
               h('div', { className: 'space' }, h('strong', { title: repo.url }, repo.dir),
                 h('div', { className: 'muted' }, `${repo.prodBranch} / ${repo.testBranch} · ${repo.state?.branch || '?'} @ ${repo.state?.head || repo.lastCommit || '?'}`),
+                repo.sync && muted(`${date(repo.sync.at)} · ${{ updated: t('已更新','Updated'), unchanged: t('已是最新','Up to date'), skipped: t('已跳过','Skipped'), failed: t('同步失败','Sync failed') }[repo.sync.state]}${repo.sync.state === 'updated' ? ` · ${repo.sync.previous} → ${repo.sync.commit}` : ''}`),
+                (!repo.sync || repo.lastError) && repo.lastPullAt && muted(`${t('上次成功拉取','Last successful pull')} · ${date(repo.lastPullAt)}`),
                 repo.lastError && h('p', { className: 'bad' }, repo.lastError)),
-              h('div', { className: 'row' }, btn(t('重新拉取', 'Pull again'), () => pull(repo), blocked), btn(t('移除', 'Remove'), () => run(t('移除关联', 'Remove link'), 'removeRepo', repo.url), blocked, 'light')))))),
+              h('div', { className: 'row' }, btn(t('重新拉取', 'Pull again'), () => pull(repo), blocked || snap.sync?.running), btn(t('移除', 'Remove'), () => run(t('移除关联', 'Remove link'), 'removeRepo', repo.url), blocked || snap.sync?.running, 'light')))))),
           setting('connectors', h('section', { className: 'card panel' },
             h('h2', null, icon('plug', 20), t('连接器使用规则', 'Connector guidance')),
             h('p', null, t('选择后自动保存，指导新会话使用哪个数据源，不更改工具权限。选项来自本机 DSH 已配置的 MCP 连接器。', 'Selections save automatically and guide new sessions. Options come from the MCP connectors configured in this DSH profile.')),

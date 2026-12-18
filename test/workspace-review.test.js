@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, readdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { setImmediate as tick } from 'node:timers/promises'
 import { createWorkbench } from '../index.js'
@@ -84,6 +84,70 @@ async function setup(t, cwd = temporary('project'), root = temporary('profile'))
 }
 
 const rule = { ...fact, text: '足迹弹窗的 weeklyLimit 为 2。', scope: '工作区代码' }
+async function rebuildArgs(f) {
+  const s = await f.call('snapshot')
+  return { confirm: true, expectedSettings: s.evolution.settings, expectedDaily: s.daily, revision: s.v2.rebuildRevision }
+}
+
+test('重建完整备份人工编辑、来源、历史、进度和计数；从原会话重新生成并保留当天预算', async t => {
+  const f = await setup(t)
+  await f.migrate(); await f.call('saveReviewSettings', settings)
+  f.append('source', '足迹弹窗额度？')
+  await f.review()
+  const first = (await f.snap()).facts[0], stale = await rebuildArgs(f)
+  await f.call('factAction', { action: 'edit', id: first.id, version: first.version, text: '足迹弹窗人工修订' })
+  await assert.rejects(f.call('rebuildKnowledge', stale), /重新确认/)
+  const agent = await f.create('check')
+  assert.match(await f.ask(agent, 1), /人工修订/)
+  const args = await rebuildArgs(f), live = join(f.cwd, '.workbench/v2')
+  const before = ['facts.json','runtime.json'].map(n => [n, readFileSync(join(live, n))])
+  const result = await f.call('rebuildKnowledge', args)
+  assert.equal(result.running, true); assert.equal(result.count, 1); assert.equal(result.runs, 1)
+  assert.equal((await f.wait()).error, '')
+  const archive = join(f.cwd, result.backup)
+  for (const [name, bytes] of before) assert.deepEqual(readFileSync(join(archive, name)), bytes)
+  assert.equal(JSON.parse(readFileSync(join(archive, 'usage.json'))).automatic, 1)
+  const { facts, runtime, usage } = await f.snap()
+  assert.equal(f.requests.length, 2); assert.deepEqual(f.requests[1].known, [])
+  assert.equal(runtime.calls, 2); assert.equal(runtime.runs.length, 1); assert.equal(runtime.lastBackup, result.backup)
+  assert.equal(runtime.runs[0].deep, true); assert.equal(usage.automatic, 0)
+  assert.equal(facts.length, 1); assert.notEqual(facts[0].id, first.id); assert.equal(facts[0].text, fact.text)
+  assert.equal(JSON.parse(readFileSync(join(live,'runtime.json'))).inputTokens, 30)
+  await assert.rejects(f.call('rebuildKnowledge', args), /重新确认/)
+  await f.review(); assert.equal(f.requests.length, 2)
+})
+
+test('无确认、日程变更、复盘运行中、额度用尽、模型失效均不能清空', async t => {
+  const f = await setup(t)
+  await f.migrate(); await f.call('saveReviewSettings', { ...settings, limit: 1 })
+  const args = await rebuildArgs(f), backup = join(f.cwd, '.workbench/backups'), before = readdirSync(backup)
+  await assert.rejects(f.call('rebuildKnowledge', { ...args, confirm: false }), /确认/)
+  await assert.rejects(f.call('rebuildKnowledge', { ...args, expectedDaily: !args.expectedDaily }), /变更/)
+  await assert.rejects(f.call('rebuildKnowledge', args, temporary('other')), /切换/)
+  f.append('chat', '足迹弹窗额度')
+  const started = Promise.withResolvers(), response = Promise.withResolvers()
+  f.model.reply = () => { started.resolve(); return response.promise }
+  await f.call('reviewNow'); await started.promise
+  await assert.rejects(f.call('rebuildKnowledge', await rebuildArgs(f)), /正在执行/)
+  response.resolve([fact]); await f.wait()
+  await assert.rejects(f.call('rebuildKnowledge', await rebuildArgs(f)), /额度/)
+  await f.call('saveReviewSettings', settings); f.model.listModels = () => []
+  await assert.rejects(f.call('rebuildKnowledge', await rebuildArgs(f)), /模型/)
+  assert.equal((await f.snap()).facts.length, 1); assert.deepEqual(readdirSync(backup), before)
+})
+
+test('清空前拒绝非知识文件和链接，不移动工作区其他数据', async t => {
+  for (const link of [false, true]) {
+    const f = await setup(t)
+    await f.migrate(); await f.call('saveReviewSettings', settings)
+    const dir = join(f.cwd, '.workbench/v2'), data = readFileSync(join(dir, 'runtime.json'))
+    if (link) symlinkSync(join(dir, 'runtime.json'), join(dir, 'usage.json'))
+    else writeFileSync(join(dir, 'unrelated.txt'), 'original')
+    await assert.rejects(f.call('rebuildKnowledge', await rebuildArgs(f)), /未知文件或链接/)
+    assert.deepEqual(readFileSync(join(dir, 'runtime.json')), data)
+  }
+})
+
 const sourceLine = 'const weeklyLimit = 2;'
 function observed(f, id = 'proofChat', external = false) {
   const time = Date.now() - 100
@@ -346,6 +410,11 @@ test('人工案例按受保护候选迁移；项目文件不能替另一个配�
   assert.equal((await g.snap()).migration.needsConsent, true); assert.equal(a.tools.size, 0)
   await assert.rejects(g.call('reviewNow'), /确认/); await g.host.tick(); assert.equal(g.requests.length, 0)
   await g.migrate(); assert.equal(a.tools.size, 6); assert.equal((await g.snap()).facts.length, 1)
+  await g.call('rebuildKnowledge', await rebuildArgs(g)); await g.wait()
+  assert.equal((await g.snap()).facts.some(x => x.userEdited), false)
+  const h = await setup(t, f.cwd)
+  await h.migrate()
+  assert.equal((await h.snap()).facts.some(x => x.userEdited), false)
 })
 
 test('关闭两个日程时不外发；每日按项目轮转，不改当前项目，失败只补一次', async t => {

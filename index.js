@@ -5,6 +5,7 @@ import { formats, workspaceFormat } from './src/schema.js'
 import { createSkillProvider } from './src/skill-provider.js'
 import { defaultRoot, openConfig } from './src/config.js'
 import { checkBranches, pullRepo, deriveDir, repoState } from './src/git.js'
+import { productionSync } from './src/repo-sync.js'
 import { writeAgentsMd, inspectAgentsMd, getAgentsMd } from './src/agents-md.js'
 import { ensureSkeleton, validateWorkspace } from './src/workspace.js'
 import {
@@ -20,7 +21,7 @@ import { history, reviewAction } from './src/memory.js'
 import { library, feedback, knowledgeAction } from './src/library.js'
 import { checkSettings, createReviews, models, settingsFor, validateSettings } from './src/reviews.js'
 import { migrationStatus, migrateWorkspace, restoreWorkspace } from './src/migration.js'
-import { enabled, projectReviews, runtimeInfo, importPreserved } from './src/project-reviews.js'
+import { enabled, projectReviews, runtimeInfo, importPreserved, rebuildRevision, archiveKnowledge } from './src/project-reviews.js'
 import { registerRecall, recallStats } from './src/recall.js'
 import { actionFact, factHistory, listFacts } from './src/facts.js'
 import { currentEvidence } from './src/verification.js'
@@ -114,6 +115,8 @@ export function createWorkbench(ctx, root = defaultRoot) {
   const reviews = createReviews({ ctx, root, signal, write: knowledgeWrite,
     maintain: (cwd, stop) => knowledgeMutation(cwd, 'evolve', [], stop) })
   const projects = projectReviews(ctx, config, signal)
+  const sync = productionSync(config, signal, cwd => projects.status(cwd).running || reviews.status(cwd).running,
+    message => ctx.logger?.warn?.(message))
   const refreshRecall = registerRecall(ctx, cwd => !!cwd && !signal.aborted && enabled(config.get(cwd)), cwd => {
     const record = config.get(cwd)
     return { evidence: record?.evidence === true, connectors: record?.connectors, revoked: record?.revoked }
@@ -129,6 +132,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
   })
   const transition = (args, restore) => mutation(async record => {
     const cwd = record.workspace
+    sync.idle(cwd)
     if (args?.confirm !== true) throw Error('请先确认知识迁移或恢复范围')
     checkSettings(record, args)
     const result = await knowledgeWrite(() => {
@@ -148,6 +152,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
   async function doPull({ url, prodBranch, testBranch }, record) {
     const cwd = record.workspace
+    sync.idle(cwd)
     const cleanUrl = String(url ?? '').trim()
     const prod = String(prodBranch ?? '').trim()
     const test = String(testBranch ?? '').trim()
@@ -221,7 +226,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     }
   }
 
-  async function snapshot(_, record) {
+  async function snapshot(_, record, retry = true) {
     const workspace = record?.workspace ?? ''
     const validated = workspace ? validateWorkspace(workspace) : { ok: false }
     let available = !!validated.ok && validated.path === workspace
@@ -245,6 +250,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
           if (migration.ready && record.knowledgeV2 !== true) Object.assign(migration, { ready: false, needsConsent: true })
           if (migration.ready) {
             v2.evidence = record.evidence === true
+            v2.rebuildRevision = rebuildRevision(record)
             v2.facts = projectFacts(record)
             v2.runtime = runtimeInfo(record)
             v2.runtime.lastChangeAt = Math.max(v2.runtime.lastChangeAt, v2.facts[0]?.updatedAt ?? 0)
@@ -266,6 +272,13 @@ export function createWorkbench(ctx, root = defaultRoot) {
         try { reports = history(workspace) } catch (error) { warning ||= error.message }
       }
     }
+    // A batch may finish while querying the individual checkouts. Don't pair an
+    // idle scheduler with a stale result or issue an unbounded chain of reads.
+    const latest = config.get()
+    if (latest?.workspace !== record?.workspace || latest?.repos !== record?.repos || latest?.autoSync !== record?.autoSync) {
+      if (retry) return snapshot(_, latest, false)
+      throw Error('仓库或项目已变化，请刷新后再试')
+    }
     const availableConnectorInfo = availableConnectors()
     if (availableConnectorInfo.error) warning = warning || availableConnectorInfo.error
     return {
@@ -274,6 +287,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       configured: available,
       workspace,
       repos,
+      sync: sync.status(record),
       connectorGroups: CONNECTOR_GROUPS,
       connectors: normalizeConnectors(record?.connectors),
       availableConnectors: availableConnectorInfo.list,
@@ -302,9 +316,14 @@ export function createWorkbench(ctx, root = defaultRoot) {
     snapshot: (args, record) => snapshot(args, record),
 
     pull: args => mutation(record => doPull(args, record)),
+    setAutoSync: args => mutation(record => sync.configure(record, args)),
+    syncRepos: args => mutation(record => sync.start(record, args)),
+    syncStatus: (_, record) => sync.status(record),
+    stopSync: (_, record) => sync.stop(record.workspace),
 
     consolidateNow: async () => {
       const started = await mutation(record => {
+        sync.idle(record.workspace)
         if (workspaceFormat(record.workspace) !== 2) return consolidate(record)
         projects.start(record, { local: true })
         return { pendingScan: projects.wait(record.workspace), cwd: record.workspace }
@@ -315,6 +334,37 @@ export function createWorkbench(ctx, root = defaultRoot) {
     },
     migrateKnowledge: args => transition(args, false),
     restoreKnowledge: args => transition(args, true),
+    rebuildKnowledge: args => mutation(async record => {
+      const cwd = requireProject(record)
+      sync.idle(cwd)
+      if (args?.confirm !== true || !args.expectedSettings || typeof args.expectedDaily !== 'boolean' ||
+          args.revision !== rebuildRevision(record)) throw Error('请刷新并重新确认清空重建范围')
+      checkSettings(record, args)
+      const idle = () => {
+        if (projects.status(cwd).running || reviews.status(cwd).running) throw Error('复盘正在执行，请先取消或等待完成')
+      }
+      idle()
+      const llm = ctx.get?.('llm'), settings = settingsFor(record)
+      if (!settings.model || !llm?.stream) throw Error('请先选择可用的 DSH 复盘模型')
+      if (runtimeInfo(record).calls >= settings.limit) throw Error('已达每日额度，未清空，请额度恢复后再试')
+      await validateSettings(llm, settings)
+      return knowledgeWrite(() => {
+        config.assertWritable()
+        idle()
+        // Cordis wraps services on access; object identity is not stable.
+        if (config.get() !== record || !ctx.get?.('llm')?.stream) throw Error('配置已变化，请刷新后重试')
+        refreshRecall.flush(cwd)
+        const result = archiveKnowledge(record, args.revision)
+        // The new store has no cursors. Start exactly once, then let ordinary
+        // incremental reviews resume interrupted or quota-limited batches.
+        try {
+          config.save({ lastEvolution: null, lastDeepDay: '', deepRetry: null })
+          return { ...result, ...projects.start(config.get(), { deep: true }) }
+        } catch {
+          return { ...result, ok: true, running: false, message: '已备份并清空，但未能启动重建，请刷新后运行增量复盘' }
+        }
+      })
+    }),
     setEvidence: args => mutation(record => {
       const cwd = requireProject(record)
       if (args?.enabled && (!args.expectedSettings || typeof args.expectedDaily !== 'boolean')) throw Error('请确认当前复盘模型和日程')
@@ -373,7 +423,9 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
     removeRepo: url =>
       mutation(record => {
-        config.save({ repos: record.repos.filter((repo) => repo.url !== url) })
+        sync.idle(record.workspace)
+        const repos = record.repos.filter((repo) => repo.url !== url)
+        config.save({ repos, ...(!repos.length ? { autoSync: false, lastSync: null, lastSyncDay: '' } : {}) })
         return { ok: true, message: '已移除关联，本地代码保留' }
       }),
 
@@ -412,6 +464,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       return { ok: true, settings: review, message: '已保存复盘设置' }
     }),
     reviewNow: args => mutation(record => {
+      sync.idle(record.workspace)
       checkSettings(record, args)
       if (workspaceFormat(record.workspace) === 2) {
         if (!settingsFor(record).model) throw Error('请先选择可用的 DSH 复盘模型')
@@ -455,7 +508,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     }
     const exempt = ['snapshot', 'setWorkspace', 'chooseDirectory'].includes(method)
     if (!exempt && !workspaceReady(record)) throw Error('请先选择可用的工作空间')
-    if (!exempt && !['reviewStatus','cancelReview','models','getIndex','getAgentsMd','factHistory','migrateKnowledge','restoreKnowledge'].includes(method)) {
+    if (!exempt && !['reviewStatus','cancelReview','syncStatus','stopSync','models','getIndex','getAgentsMd','factHistory','migrateKnowledge','restoreKnowledge'].includes(method)) {
       config.assertWritable()
       if (workspaceFormat(record.workspace) === 2 && !migrationStatus(record.workspace).ready) throw Error('请先恢复未完成的迁移')
       ensureSkeleton(record.workspace)
@@ -464,17 +517,18 @@ export function createWorkbench(ctx, root = defaultRoot) {
   }
 
   async function tick(now = Date.now()) {
-    projects.tick(now)
+    await changes(() => sync.tick(now))
+    projects.tick(now, sync.busy)
     const record = config.get()
     if (!record || signal.aborted || workspaceFormat(record.workspace) === 2) return
     const cwd = record.workspace, day = dueDay(now), settings = settingsFor(record)
-    if (reviews.status(cwd).running) return
+    if (sync.busy(cwd) || reviews.status(cwd).running) return
     const daily = record.daily && day && day !== record.lastDay && now >= (nextDaily.get(cwd) ?? 0)
     const retry = record.daily && settings.model && day && record.deepRetry?.day === day && now >= record.deepRetry.at
     const incremental = settings.model && settings.incremental && now >= (nextIncrement.get(cwd) ?? 0)
     if (!daily && !retry && !incremental) return
     await mutation(async () => {
-      if (config.get() !== record || !workspaceReady(record) || reviews.status(cwd).running || workspaceFormat(cwd) === 2) return
+      if (config.get() !== record || !workspaceReady(record) || sync.busy(cwd) || reviews.status(cwd).running || workspaceFormat(cwd) === 2) return
       ensureSkeleton(cwd)
       if (daily) {
         nextDaily.set(cwd, now + 600000)
@@ -509,7 +563,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       let timer
       try {
         await Promise.race([
-          Promise.allSettled([projects.drain(), reviews.wait(), changes(() => {}), writes(() => {})]),
+          Promise.allSettled([sync.drain(), projects.drain(), reviews.wait(), changes(() => {}), writes(() => {})]),
           new Promise(resolve => { timer = setTimeout(resolve, 1500) }),
         ])
       } finally { clearTimeout(timer) }

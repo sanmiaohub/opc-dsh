@@ -93,49 +93,68 @@ async function checkoutExists(target, signal) {
   return true
 }
 
+class SkipUpdate extends Error {}
+
 async function cleanProduction(target, url, branch, signal) {
-  if (await git(target, ['config', '--local', '--get-all', 'remote.origin.url'], signal) !== url) throw new Error('目标仓库的 origin 不匹配，未更新')
-  if (await git(target, ['branch', '--show-current'], signal) !== branch) throw new Error(`当前不是生产分支 ${branch}，未切换分支或更新`)
-  if (await git(target, ['status', '--porcelain', '--untracked-files=normal'], signal)) throw new Error('仓库有未提交改动，未更新')
+  if (await git(target, ['config', '--local', '--get-all', 'remote.origin.url'], signal) !== url) throw new SkipUpdate('目标仓库的 origin 不匹配，未更新')
+  if (await git(target, ['branch', '--show-current'], signal) !== branch) throw new SkipUpdate(`当前不是生产分支 ${branch}，未切换分支或更新`)
+  if (await git(target, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], signal)) throw new SkipUpdate('仓库有未提交改动，未更新')
+  for (const marker of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START']) {
+    if (await stat(join(target, '.git', marker))) throw new SkipUpdate('仓库有未完成的 Git 操作，未更新')
+  }
+  return git(target, ['rev-parse', '--verify', 'HEAD^{commit}'], signal)
 }
 
-async function pull(url, prod, target, root, signal) {
+async function pull(url, prod, target, root, signal, existingOnly) {
   const exists = await checkoutExists(target, signal)
-  let message = '已克隆'
+  let message = '已克隆', previous
   if (exists) {
-    await cleanProduction(target, url, prod, signal)
+    const head = await cleanProduction(target, url, prod, signal)
+    previous = await git(target, ['rev-parse', '--short', head], signal)
     // 更新浅克隆时不要再加 --depth=1，否则新增提交与本地 HEAD 间的祖先关系会丢失。
-    await git(target, ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${prod}`], signal)
-    const next = await git(target, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], signal)
-    await cleanProduction(target, url, prod, signal)
-    if (await git(target, ['rev-parse', 'HEAD'], signal) === next) message = '已是最新'
+    // 不依赖其他后台 fetch 也会改写的 FETCH_HEAD，也不沿用自定义的抓取映射。
+    const ref = `refs/remotes/origin/${prod}`
+    await git(target, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-prune', '--no-write-fetch-head', '--refmap=', 'origin', `refs/heads/${prod}:${ref}`], signal)
+    const next = await git(target, ['rev-parse', '--verify', `${ref}^{commit}`], signal)
+    if (await cleanProduction(target, url, prod, signal) !== head) throw new SkipUpdate('拉取期间本地提交已变化，未合并')
+    if (head === next) message = '已是最新'
     else {
-      try { await git(target, ['merge-base', '--is-ancestor', 'HEAD', next], signal) }
-      catch { throw new Error('本地生产分支领先或已分叉，无法快进，已保留本地提交') }
-      await git(target, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', next], signal)
+      try { await git(target, ['merge-base', '--is-ancestor', head, next], signal) }
+      catch (err) {
+        if (err.cause?.code !== 1) throw err
+        throw new SkipUpdate('本地生产分支领先或已分叉，无法快进，已保留本地提交')
+      }
+      await git(target, ['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', next], signal)
+      if (await git(target, ['rev-parse', 'HEAD'], signal) !== next) throw Error('更新后提交不一致，请检查本地仓库')
       message = '已快进更新'
     }
   } else {
+    if (existingOnly) throw new SkipUpdate('本地仓库缺失，请手动重新拉取')
     await git(root, ['clone', '--depth', '1', '--single-branch', '--branch', prod, '--', url, target], signal, 300000)
     if (await git(target, ['branch', '--show-current'], signal) !== prod) throw new Error('检出结果不是指定的生产分支，请检查远端分支')
   }
-  return { ok: true, message, commit: await git(target, ['rev-parse', '--short', 'HEAD'], signal) }
+  return { ok: true, message, previous, commit: await git(target, ['rev-parse', '--short', 'HEAD'], signal) }
 }
 
-export async function pullRepo(url, prodBranch, dir, workspace, signal) {
+export async function pullRepo(url, prodBranch, dir, workspace, signal, { existingOnly = false } = {}) {
   signal?.throwIfAborted()
   try {
     if (dir !== deriveDir(url) || !isAbsolute(workspace)) throw new Error('仓库目录或工作空间不匹配')
     const root = await realpath(workspace)
+    if (existingOnly && root !== workspace) throw Error('工作空间路径已经变化')
     const target = join(root, dir)
     await validateBranch(root, prodBranch, '生产', signal)
     if (pulling.has(target)) throw new Error('该仓库正在拉取，请稍候')
     pulling.add(target)
-    try { return await pull(url.trim(), prodBranch, target, root, signal) }
+    try { return await pull(url.trim(), prodBranch, target, root, signal, existingOnly) }
     finally { pulling.delete(target) }
   } catch (error) {
     signal?.throwIfAborted()
-    return { ok: false, message: error.message }
+    // Background reports persist in the profile. Never store raw Git/SSH diagnostics there.
+    const message = existingOnly && error.cause ? (error.cause.killed ? 'Git 操作超时' :
+      error.cause.code === 'ENOENT' ? '找不到 Git 或本地目录' :
+      error.cause.cmd?.includes(' fetch ') ? '抓取失败，请检查生产分支、SSH 权限或网络' : 'Git 操作失败，请检查本地仓库') : error.message
+    return { ok: false, skipped: error instanceof SkipUpdate, message }
   }
 }
 

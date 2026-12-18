@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { abortable, streamReview } from './engine.js'
 import { settingsFor } from './reviews.js'
@@ -62,8 +62,75 @@ function load(cwd) {
 export function runtimeInfo(record) {
   const { state } = load(record.workspace)
   const out = { limit: settingsFor(record).limit, runs: state.runs }
+  if (typeof state.lastBackup === 'string' && /^rebuild-\d+-[a-f0-9-]{36}$/u.test(state.lastBackup)) {
+    out.lastBackup = `.workbench/backups/${state.lastBackup}/v2`
+  }
   for (const key of ['lastScanAt','lastModelAt','lastChangeAt','calls','processed','total','pending','failed','running','unchanged','skipped']) out[key] = state[key] ?? 0
   return out
+}
+
+// A confirmation belongs to one revision of this project. Counter flushes
+// alone do not change the knowledge or the price/scope of a rebuild.
+export function rebuildRevision(record) {
+  const cwd = record.workspace, root = join(cwd, '.workbench')
+  const stamp = ['schema.json', 'v2/facts.json', 'v2/runtime.json'].map(name => {
+    const s = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false })
+    return s && `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}`
+  })
+  return digest([cwd, stamp, today(), settingsFor(record), !!record.daily, !!record.evidence,
+    record.evidenceRevision, record.connectors, record.revoked])
+}
+
+function checkStore(dir) {
+  if (realpathSync(dir) !== dir || !stat(dir).isDirectory()) throw Error('知识目录已变化')
+  for (const name of readdirSync(dir)) {
+    const s = stat(join(dir, name))
+    if (!['facts.json', 'runtime.json', 'usage.json'].includes(name) || !s?.isFile() || s.nlink !== 1) {
+      throw Error('知识目录存在未知文件或链接，未清空')
+    }
+  }
+}
+
+// Synchronous, called under both Host queues with review jobs stopped. Keep
+// the original directory intact, including all source indexes and counters.
+export function archiveKnowledge(record, revision) {
+  const cwd = record.workspace, root = join(cwd, '.workbench'), live = join(root, 'v2'), backups = join(root, 'backups')
+  function guard() {
+    if (!enabled(record) || realpathSync(backups) !== backups || revision !== rebuildRevision(record)) {
+      throw Error('知识、复盘进度或设置已变化，请刷新后重新确认')
+    }
+    checkStore(live)
+  }
+  guard()
+  blockedDecisions(cwd) // Verify the migration manifest before changing the store.
+  const count = listFacts(cwd).length
+  const { state: { day, calls, inputTokens, outputTokens, runs } } = load(cwd)
+  const name = `rebuild-${Date.now()}-${randomUUID()}`
+  const fresh = JSON.stringify({ version: 2, day, calls, inputTokens, outputTokens, imported: true,
+    lastBackup: name, cursors: {}, comparisons: [], runs: [], processed: 0, pending: 0 })
+  const base = join(backups, name), archive = join(base, 'v2'), stage = join(base, 'fresh')
+  mkdirSync(base, { mode: 0o700 })
+  mkdirSync(stage, { mode: 0o700 })
+  const path = join(stage, 'runtime.json')
+  writeFileSync(path, fresh, { flag: 'wx', mode: 0o600, flush: true })
+  const validate = () => {
+    if (realpathSync(base) !== base || realpathSync(stage) !== stage || realpathSync(path) !== path ||
+        bytes(path) !== fresh || stat(archive)) throw Error('备份路径已变化')
+    checkStore(stage)
+  }
+  validate()
+  guard()
+  renameSync(live, archive)
+  try {
+    checkStore(archive)
+    if (stat(live) || realpathSync(stage) !== stage) throw Error('知识目录已被其他进程修改')
+    renameSync(stage, live)
+  } catch (e) {
+    if (!stat(live) && realpathSync(archive) === archive) renameSync(archive, live)
+    else throw Error(`目录切换失败，原知识已保存到 ${archive}`)
+    throw e
+  }
+  return { backup: `.workbench/backups/${name}/v2`, count, runs: runs.length, calls }
 }
 
 // Called only after the migration manifest and the profile's permission agree.
@@ -344,12 +411,13 @@ export function projectReviews(ctx, config, lifetime) {
   })
   // One scheduled project at a time. Keep a rotation so a large or unavailable
   // workspace cannot monopolize every tick; the active UI selection is unrelated.
-  function tick(now) {
+  function tick(now, syncing = () => false) {
     if (lifetime.aborted || [...jobs.values()].some(j => j.running)) return
     const spaces = config.list().filter(s => s.knowledgeV2)
     const index = spaces.findIndex(s => s.workspace === lastProject)
     for (let i = 1; i <= spaces.length; i++) {
       const record = spaces[(index + i) % spaces.length], cwd = record.workspace
+      if (syncing(cwd)) continue
       const settings = settingsFor(record), day = dueDay(now)
       const daily = !!(record.daily && day && record.lastDay !== day)
       const retry = !!(record.daily && day && record.deepRetry?.day === day && now >= record.deepRetry.at)

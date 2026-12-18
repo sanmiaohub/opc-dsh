@@ -42,6 +42,20 @@ test('迁移说明区分未选模型、手动、自动增量和每日深度策�
   assert.match(source, /if \(full && !window\.confirm\([^\n]+return\s+const args = reviewArgs[^\n]+\s+if \(full\) args\.full = true/)
 })
 
+test('清空重建确认绑定知识版本、模型、日程和费用，明确包含人工知识', () => {
+  const { rebuildPlan } = client(), t = zh => zh
+  const settings = { model: 'M', provider: 'P', limit: 2 }
+  const snap = { daily: true, evolution: { settings }, v2: { rebuildRevision: 'rev', evidence: true,
+    facts: [item, { ...target, userEdited: true }], runtime: { calls: 1, runs: [{}] } } }
+  const plan = rebuildPlan(snap, 0, t)
+  assert.match(plan.scope, /2 条知识（含 1 条人工编辑）/); assert.match(plan.cost, /P \/ M.*1\/2/)
+  assert.match(plan.evidence, /代码/)
+  assert.deepEqual({ ...plan.args }, { confirm: true, revision: 'rev', expectedSettings: settings, expectedDaily: true })
+  assert.equal(rebuildPlan(snap, 1, t).args, undefined)
+  snap.v2.runtime.calls = 2; assert.match(rebuildPlan(snap, 0, t).reason, /额度/)
+  snap.evolution.job = { running: true }; assert.equal(rebuildPlan(snap, 0, t).args, undefined)
+})
+
 test('编辑绑定草稿原版本，空白、超长、原文变更或停用后不可保存', () => {
   const edit = { original: item.text, version: 2, text: '  确认\n共享  ' }
   assert.deepEqual({ ...factArgs(item, 'edit', edit) }, { id: item.id, action: 'edit', version: 2, text: '确认 共享' })

@@ -172,6 +172,22 @@ test('复盘校验每日额度，保留服务商和模型配对；停用时同�
   for (const deep of [true, false]) assert.deepEqual({ ...reviewArgs(snap, 'reviewNow', deep) }, { deep, expectedSettings: settings })
 })
 
+test('仓库同步只轮询只读状态，结果区分失败、跳过与未执行', async () => {
+  const queue = [], seen = [], updates = []
+  const { watchReview, syncSummary } = client(async (_path, options) => {
+    seen.push(JSON.parse(options.body))
+    return Response.json({ ok: true, result: { running: seen.length < 2 } })
+  })
+  const stop = watchReview('/saved', job => updates.push(job.running), assert.fail, {
+    setTimeout(fn) { queue.push(fn) }, clearTimeout() {},
+  }, 'syncStatus')
+  await queue.shift()(); await queue.shift()(); stop()
+  assert.deepEqual(updates, [true, false]); assert.equal(queue.length, 0)
+  for (const request of seen) assert.deepEqual(request, { method: 'syncStatus', workspace: '/saved' })
+  assert.equal(syncSummary({ scheduled: true, updated: 2, unchanged: 0, skipped: 1, failed: 3, stopped: 4 }, zh => zh),
+    '自动同步 · 更新 2 · 已是最新 0 · 跳过 1 · 失败 3 · 未执行 4')
+})
+
 test('后台复盘串行轮询只读状态，完成或连续失败达到上限后停止，不重复启动', async () => {
   for (const fails of [false, true]) {
     const queue = [], seen = [], updates = [], errors = []

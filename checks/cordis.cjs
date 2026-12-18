@@ -61,7 +61,22 @@ async function checkModel() {
     }
     assert.equal(calls,2)
     assert.equal(runtimeInfo(record).calls,2)
-    console.log('DSH LLM service: isolated local adapter, stream and incremental skip OK.')
+    const profile = join(cwd, 'isolated-profile')
+    require('../src/config.js').openConfig(profile).save({ ...record, daily:false }, cwd)
+    const workbench = host.createWorkbench(ctx, profile)
+    const call = (method,args) => workbench.invoke({method, args, workspace:cwd})
+    try {
+      const s = await call('snapshot')
+      const job = await call('rebuildKnowledge', { confirm:true, expectedSettings:s.evolution.settings,
+        expectedDaily:s.daily, revision:s.v2.rebuildRevision })
+      assert.equal(job.running,true)
+      for(let i=0;i<1000 && (await call('reviewStatus')).running;i++) await tick()
+      assert.equal((await call('reviewStatus')).running,false)
+      assert.equal(calls,3)
+      assert.equal(runtimeInfo(record).lastBackup,job.backup)
+      assert.equal(runtimeInfo(record).calls,3)
+    } finally { await workbench.close() }
+    console.log('DSH LLM service: isolated local adapter, stream, incremental skip and rebuild OK.')
   } finally {
     unregister()
     assert.equal(realpathSync(cwd),cwd); assert.ok(cwd.startsWith(prefix))
