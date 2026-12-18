@@ -18,8 +18,17 @@ import { listTasks, linkSession, continueTask } from './src/tasks.js'
 import { history, reviewAction } from './src/memory.js'
 import { library, feedback, knowledgeAction } from './src/library.js'
 import { checkSettings, createReviews, models, settingsFor, validateSettings } from './src/reviews.js'
+import { migrationStatus, migrateWorkspace, restoreWorkspace } from './src/migration.js'
+import { enabled, projectReviews, runtimeInfo, importPreserved } from './src/project-reviews.js'
+import { registerRecall, recallStats } from './src/recall.js'
+import { actionFact, factHistory, listFacts } from './src/facts.js'
 
 export const name = 'opc-workbench'
+// Only expose editable/display fields. The evidence index stays on the Host.
+function publicFact({ id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited }) {
+  return { id, key, title, text, category, scope, status, version, updatedAt, aliases, alternative, userEdited }
+}
+
 export const inject = [
   'skills',
   'tools',
@@ -87,6 +96,35 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
   const reviews = createReviews({ ctx, root, signal, write: knowledgeWrite,
     maintain: (cwd, stop) => knowledgeMutation(cwd, 'evolve', [], stop) })
+  const projects = projectReviews(ctx, config, signal)
+  const refreshRecall = registerRecall(ctx, cwd => !!cwd && !signal.aborted && enabled(config.get(cwd)))
+  const scheduler = cwd => workspaceFormat(cwd) === 2 ? projects : reviews
+  function requireProject(record) {
+    if (!enabled(record)) throw Error('请先确认启用工作区知识或恢复未完成的迁移')
+    return record.workspace
+  }
+  const legacyWrite = fn => guardedQueue(writes, record => {
+    if (workspaceFormat(record.workspace) === 2) throw Error('旧知识操作已停用，请刷新')
+    return fn(record.workspace)
+  })
+  const transition = (args, restore) => mutation(async record => {
+    const cwd = record.workspace
+    if (args?.confirm !== true) throw Error('请先确认知识迁移或恢复范围')
+    checkSettings(record, args)
+    const result = await knowledgeWrite(() => {
+      config.assertWritable()
+      if (reviews.status(cwd).running || projects.status(cwd).running) throw Error('复盘正在执行，请先取消或等待完成')
+      if (!restore && enabled(record)) return { ok: true, message: '工作区知识已启用，无需重复迁移' }
+      if (restore) refreshRecall.flush(cwd)
+      const result = restore ? restoreWorkspace(cwd) : migrateWorkspace(cwd)
+      if (!restore) importPreserved(cwd)
+      config.save({ knowledgeV2: !restore, lastDay: '', lastDeepDay: '', lastEvolution: null, deepRetry: null })
+      projects.wake(cwd)
+      return result
+    })
+    await Promise.all([refreshRecall(), bind.refresh(cwd)])
+    return result
+  })
 
   async function doPull({ url, prodBranch, testBranch }, record) {
     const cwd = record.workspace
@@ -178,11 +216,22 @@ export function createWorkbench(ctx, root = defaultRoot) {
         repos.push({ ...repo, state: await repoState(repo.dir, workspace, signal) })
       }
     }
-    let knowledge
+    let knowledge, v2
     if (available) {
       try {
-        knowledge = await knowledgeRead(workspace, 'stats', [], signal)
+        const migration = migrationStatus(workspace)
+        v2 = { migration }
+        if (workspaceSchema === 2) {
+          if (migration.ready && record.knowledgeV2 !== true) Object.assign(migration, { ready: false, needsConsent: true })
+          if (migration.ready) {
+            v2.facts = listFacts(workspace).map(publicFact)
+            v2.runtime = runtimeInfo(record)
+            v2.runtime.lastChangeAt = Math.max(v2.runtime.lastChangeAt, v2.facts[0]?.updatedAt ?? 0)
+            v2.usage = recallStats(workspace)
+          }
+        } else knowledge = await knowledgeRead(workspace, 'stats', [], signal)
       } catch (error) {
+        if (workspaceSchema === 2 && v2) Object.assign(v2.migration, { ready: false, warning: error.message })
         warning = warning || error.message
       }
     } else if (workspace) {
@@ -191,8 +240,10 @@ export function createWorkbench(ctx, root = defaultRoot) {
     let tasks = [], items = [], reports = []
     if (available) {
       try { tasks = await listTasks(ctx, root, record, signal) } catch (error) { warning ||= error.message }
-      try { items = library(workspace) } catch (error) { warning ||= error.message }
-      try { reports = history(workspace) } catch (error) { warning ||= error.message }
+      if (workspaceSchema !== 2 && workspaceFormat(workspace) !== 2) {
+        try { items = library(workspace) } catch (error) { warning ||= error.message }
+        try { reports = history(workspace) } catch (error) { warning ||= error.message }
+      }
     }
     const availableConnectorInfo = availableConnectors()
     if (availableConnectorInfo.error) warning = warning || availableConnectorInfo.error
@@ -205,13 +256,13 @@ export function createWorkbench(ctx, root = defaultRoot) {
       connectorGroups: CONNECTOR_GROUPS,
       connectors: normalizeConnectors(record?.connectors),
       availableConnectors: availableConnectorInfo.list,
-      knowledge,
+      knowledge, v2,
       warning,
       agentsMd: available ? inspectAgentsMd(workspace) : {},
       daily: !!record?.daily,
       lastEvolution: record?.lastEvolution,
       tasks, library: items,
-      evolution: { settings: settingsFor(record), job: reviews.status(workspace), history: reports },
+      evolution: { settings: settingsFor(record), job: (workspaceSchema === 2 ? projects : reviews).status(workspace), history: reports },
     }
   }
 
@@ -231,7 +282,24 @@ export function createWorkbench(ctx, root = defaultRoot) {
 
     pull: args => mutation(record => doPull(args, record)),
 
-    consolidateNow: () => mutation(record => consolidate(record)),
+    consolidateNow: async () => {
+      const started = await mutation(record => {
+        if (workspaceFormat(record.workspace) !== 2) return consolidate(record)
+        projects.start(record, { local: true })
+        return { pendingScan: projects.wait(record.workspace), cwd: record.workspace }
+      })
+      if (!started?.pendingScan) return started
+      const result = await started.pendingScan
+      return { ok: !result.failed && !result.cancelled, ...result, message: result.message || projects.status(started.cwd).error || '已取消' }
+    },
+    migrateKnowledge: args => transition(args, false),
+    restoreKnowledge: args => transition(args, true),
+    factAction: args => guardedQueue(writes, record => {
+      if (args?.action === 'merge' && !Number.isSafeInteger(args.targetVersion)) throw Error('合并须核对目标版本')
+      const { ok, fact } = actionFact(requireProject(record), args)
+      return { ok, fact: publicFact(fact) }
+    }),
+    factHistory: (args, record) => factHistory(requireProject(record), args?.id).map(publicFact),
 
     // 目录选择不进入任何队列：它等待用户操作，绝不能阻塞其它请求。
     async chooseDirectory() {
@@ -251,6 +319,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
         if (old && old !== check.path) reviews.cancel(old)
         const existing = config.get(check.path)
         config.save({ daily: existing?.daily ?? true }, check.path)
+        await refreshRecall()
         return { ok: true, created, workspace: check.path }
       }, true),
 
@@ -272,7 +341,9 @@ export function createWorkbench(ctx, root = defaultRoot) {
     updateAgentsMd: () =>
       mutation(async record => ({ ok: true, outcome: await writeAgentsMd(record, signal) })),
 
-    getIndex: (_, record) => knowledgeRead(record.workspace, 'index', [], signal),
+    getIndex: (_, record) => workspaceFormat(record.workspace) === 2
+      ? { ok: true, text: listFacts(requireProject(record)).filter(f => ['candidate','active'].includes(f.status)).map(f => `${f.title} · ${f.scope} · ${f.status}`).join('\n') }
+      : knowledgeRead(record.workspace, 'index', [], signal),
     getAgentsMd: (_, record) => getAgentsMd(record.workspace),
 
     setDaily: (args) => {
@@ -296,24 +367,30 @@ export function createWorkbench(ctx, root = defaultRoot) {
       checkSettings(record, args)
       const review = await validateSettings(ctx.get?.('llm'), args)
       signal.throwIfAborted()
-      reviews.cancel(record.workspace)
+      scheduler(record.workspace).cancel(record.workspace)
+      projects.wake(record.workspace)
       config.save({ review, deepRetry: null })
       return { ok: true, settings: review, message: '已保存复盘设置' }
     }),
     reviewNow: args => mutation(record => {
       checkSettings(record, args)
+      if (workspaceFormat(record.workspace) === 2) {
+        if (!settingsFor(record).model) throw Error('请先选择可用的 DSH 复盘模型')
+        if (args?.deep && record.deepRetry && !projects.status(record.workspace).running) config.save({ deepRetry: null })
+        return projects.start(record, { deep: args?.deep === true, full: args?.full === true })
+      }
       if (args?.deep && record.deepRetry && !reviews.status(record.workspace).running) config.save({ deepRetry: null })
       return reviews.start(record, args?.deep === true)
     }),
-    reviewStatus: (_, record) => reviews.status(record.workspace),
+    reviewStatus: (_, record) => scheduler(record.workspace).status(record.workspace),
     cancelReview: (_, record) => {
-      const status = reviews.cancel(record.workspace)
+      const status = scheduler(record.workspace).cancel(record.workspace)
       if (record.deepRetry) config.save({ deepRetry: null })
-      return status
+      return { ok: true, ...status }
     },
-    reviewAction: args => guardedQueue(writes, record => reviewAction(record.workspace, args)),
-    knowledgeAction: args => guardedQueue(writes, record => knowledgeAction(record.workspace, args)),
-    feedback: args => guardedQueue(writes, record => feedback(record.workspace, args)),
+    reviewAction: args => legacyWrite(cwd => reviewAction(cwd, args)),
+    knowledgeAction: args => legacyWrite(cwd => knowledgeAction(cwd, args)),
+    feedback: args => legacyWrite(cwd => feedback(cwd, args)),
   }
 
   function workspaceReady(record) {
@@ -334,16 +411,18 @@ export function createWorkbench(ctx, root = defaultRoot) {
     }
     const exempt = ['snapshot', 'setWorkspace', 'chooseDirectory'].includes(method)
     if (!exempt && !workspaceReady(record)) throw Error('请先选择可用的工作空间')
-    if (!exempt && !['reviewStatus','cancelReview','models','getIndex','getAgentsMd'].includes(method)) {
+    if (!exempt && !['reviewStatus','cancelReview','models','getIndex','getAgentsMd','factHistory','migrateKnowledge','restoreKnowledge'].includes(method)) {
       config.assertWritable()
+      if (workspaceFormat(record.workspace) === 2 && !migrationStatus(record.workspace).ready) throw Error('请先恢复未完成的迁移')
       ensureSkeleton(record.workspace)
     }
     return operations[method](args, record)
   }
 
   async function tick(now = Date.now()) {
+    projects.tick(now)
     const record = config.get()
-    if (!record || signal.aborted) return
+    if (!record || signal.aborted || workspaceFormat(record.workspace) === 2) return
     const cwd = record.workspace, day = dueDay(now), settings = settingsFor(record)
     if (reviews.status(cwd).running) return
     const daily = record.daily && day && day !== record.lastDay && now >= (nextDaily.get(cwd) ?? 0)
@@ -351,7 +430,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     const incremental = settings.model && settings.incremental && now >= (nextIncrement.get(cwd) ?? 0)
     if (!daily && !retry && !incremental) return
     await mutation(async () => {
-      if (config.get() !== record || !workspaceReady(record) || reviews.status(cwd).running) return
+      if (config.get() !== record || !workspaceReady(record) || reviews.status(cwd).running || workspaceFormat(cwd) === 2) return
       ensureSkeleton(cwd)
       if (daily) {
         nextDaily.set(cwd, now + 600000)
@@ -386,7 +465,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
       let timer
       try {
         await Promise.race([
-          Promise.allSettled([reviews.wait(), changes(() => {}), writes(() => {})]),
+          Promise.allSettled([projects.drain(), reviews.wait(), changes(() => {}), writes(() => {})]),
           new Promise(resolve => { timer = setTimeout(resolve, 1500) }),
         ])
       } finally { clearTimeout(timer) }

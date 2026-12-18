@@ -1,4 +1,5 @@
 import { instructions, sessionBinding } from './sessions.js'
+import { workspaceFormat } from './schema.js'
 
 const text = { type: 'string', minLength: 1, maxLength: 4096 }
 const list = { type: 'array', items: text, maxItems: 40 }
@@ -42,7 +43,8 @@ export function scopedTools(ctx, root, job) {
         interpolate: false,
         text: instructions(binding),
       })
-      for (const [name, description, properties, required] of definitions) {
+      const legacy = workspaceFormat(path) !== 2
+      for (const [name, description, properties, required] of legacy ? definitions : []) {
         scoped.tools.register({
           name,
           description,
@@ -80,7 +82,7 @@ export function scopedTools(ctx, root, job) {
         effects.delete(agent)
       }
     })
-    effects.set(agent, () => dispose.dispose())
+    effects.set(agent, Object.assign(() => dispose.dispose(), { binding }))
     await dispose
     if (!ready) throw Error('知识工具未就绪，请检查会话预设')
     return effects.get(agent)
@@ -93,6 +95,13 @@ export function scopedTools(ctx, root, job) {
   })
   for (const agent of ctx.agents.list()) {
     bind(agent, sessionBinding(root, agent.id)).catch((e) => ctx.logger?.warn?.(e.message))
+  }
+  bind.refresh = async cwd => {
+    const pending = [...effects].filter(([, stop]) => stop.binding.workspace === cwd)
+    await Promise.allSettled(pending.map(async ([agent, stop]) => {
+      await stop()
+      await bind(agent, stop.binding)
+    }))
   }
   return bind
 }

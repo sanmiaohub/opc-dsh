@@ -32,12 +32,11 @@ export function validateWorkspace(path) {
 
 /** 建 .workbench/ 与 .dsh/skills/ 骨架。幂等。 */
 export function ensureSkeleton(workspace) {
-  workspaceFormat(workspace)
+  const v2 = workspaceFormat(workspace) === 2
   const created = []
   const dirs = [
     join(workspace, '.workbench'),
-    ...['analyses', 'iterations', 'cases'].map(name => join(workspace, '.workbench', name)),
-    join(workspace, '.workbench', 'playbooks'),
+    ...['analyses', 'iterations', ...(v2 ? [] : ['cases', 'playbooks'])].map(name => join(workspace, '.workbench', name)),
     join(workspace, '.dsh'),
     join(workspace, '.dsh', 'skills'),
   ]
@@ -49,6 +48,7 @@ export function ensureSkeleton(workspace) {
       created.push(dir)
     }
   }
+  if (v2) return created
   const index = join(workspace, '.workbench', 'INDEX.md')
   const info = lstatSync(index, {throwIfNoEntry:false})
   if (info && !info.isFile()) throw new Error('索引不是普通文件')

@@ -1,7 +1,7 @@
 import { readFile, lstat, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import * as knowledge from './knowledge.js'
-import { registerWorkspace } from './schema.js'
+import { registerWorkspace, workspaceFormat } from './schema.js'
 
 const ACTIONS = new Set(['recall', 'distill', 'cite', 'stats', 'index', 'evolve'])
 
@@ -16,6 +16,7 @@ export async function knowledgeJob(cwd, action, args = [], signal) {
 
   const realCwd = await realpath(cwd)
   if (realCwd !== cwd) throw new Error('工作空间路径已经变化')
+  if (workspaceFormat(cwd) === 2) throw Error('旧案例工具已停用，请改用项目知识检索')
   signal?.throwIfAborted()
 
   if (action === 'index') {
@@ -33,6 +34,7 @@ export async function knowledgeJob(cwd, action, args = [], signal) {
   // 让出一次事件循环，避免连续同步调用饿死主线程
   await new Promise((resolve) => setImmediate(resolve))
   signal?.throwIfAborted()
+  if (workspaceFormat(cwd) === 2) throw Error('知识版本已变化，请刷新')
   if (action !== 'stats') registerWorkspace(cwd)
   if (action === 'evolve' || action === 'stats') return knowledge.scanAsync(cwd, action, args[0], signal)
   return knowledge[action](cwd, ...args)

@@ -76,7 +76,7 @@ export function openConfig(root = defaultRoot) {
   const get = (path = db.active) => (path && Object.hasOwn(db.spaces, path) ? db.spaces[path] : undefined)
   const warning = () => blocked || corruptWarning
 
-  function save(patch, path = db.active) {
+  function save(patch, path = db.active, activate = true) {
     assertWritable()
     if (!path) throw new Error('请先选择工作空间')
     const existing = get(path)
@@ -90,7 +90,7 @@ export function openConfig(root = defaultRoot) {
       workspace: path,
     }
     record.connectors = normalizeConnectors(record.connectors)
-    const next = { ...db, schemaVersion: formats.config, active: path, spaces: { ...db.spaces, [path]: record } }
+    const next = { ...db, schemaVersion: formats.config, active: activate ? path : db.active, spaces: { ...db.spaces, [path]: record } }
     mkdirSync(root, { recursive: true, mode: 0o700 })
     if (legacy) writeFileSync(`${file}.pre-v${formats.config}.${randomUUID()}.bak`, source, { flag: 'wx', mode: 0o600 })
     const tmp = `${file}.${randomUUID()}.tmp`
@@ -106,5 +106,5 @@ export function openConfig(root = defaultRoot) {
     return record
   }
 
-  return { get, save, warning, assertWritable, format: () => blocked || corruptWarning || source === null ? null : legacy ? 0 : formats.config }
+  return { get, save, list: () => Object.values(db.spaces), warning, assertWritable, format: () => blocked || corruptWarning || source === null ? null : legacy ? 0 : formats.config }
 }

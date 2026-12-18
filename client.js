@@ -30,6 +30,44 @@ function opcClient(send) {
       (!needle || [item.title, item.body, item.id, item.domain, item.entry, item.rootCause, ...(item.repos || []),
         ...(item.evidence || [])].join('\n').toLowerCase().includes(needle)))
   }
+  const currentFact = item => ['active', 'candidate', 'conflict'].includes(item.status)
+  function knowledgeMode(migration) {
+    if (!migration) return 'legacy'
+    if (migration.interrupted) return 'blocked'
+    if (migration.version === 2 && migration.needsConsent) return migration.warning || migration.ready ? 'blocked' : 'consent'
+    if (migration.version === 2 && migration.ready === true) return 'workspace'
+    if (migration.warning || ![0, 1].includes(migration.version) || migration.ready) return 'blocked'
+    return 'legacy'
+  }
+  function migrationPlan(settings, daily, t) {
+    if (!settings.model) return t('尚未选择模型。启用后将等待配置模型再分析会话。','No model selected. Session analysis will wait for a model.')
+    const route = `${settings.provider} / ${settings.model} · ${t(`每日最多 ${settings.limit} 次`, `Up to ${settings.limit} calls per day`)}`
+    const jobs = [settings.incremental && t('自动增量复盘','Automatic incremental review'), daily && t('每日深度复盘（北京时间 02:00）','Daily deep review (02:00 Asia/Shanghai)')].filter(Boolean)
+    return `${route}\n${jobs.length ? t(`启用后按已保存的设置处理历史：${jobs.join('、')}。`, `History will be processed according to saved settings: ${jobs.join(', ')}.`) :
+      t('自动增量与每日复盘均已关闭。启用后请手动发起增量复盘处理历史。','Both schedules are off. Start an incremental review manually to process history.')}`
+  }
+  function filterFacts(facts, { category, status = 'current', query = '' }) {
+    const words = query.toLowerCase().trim().split(/\s+/u).filter(Boolean)
+    return facts.filter(item => {
+      if (category && category !== item.category) return false
+      if (status === 'current' ? !currentFact(item) : status && status !== item.status) return false
+      if (!words.length) return true
+      const text = [item.title, item.text, item.key, item.scope, item.alternative, ...(item.aliases || [])].join('\n').toLowerCase()
+      return words.every(word => text.includes(word))
+    })
+  }
+  function factArgs(item, action, edit, target) {
+    if (!currentFact(item)) return null
+    const args = { id: item.id, action, version: item.version }
+    if (action === 'edit') {
+      const text = edit?.text.trim().replace(/\s+/gu, ' ')
+      return text && text.length <= 2000 && edit.version === item.version && edit.original === item.text && text !== item.text ? { ...args, text } : null
+    }
+    const fold = scope => (scope || '').normalize('NFKC').trim().toLowerCase()
+    if (action === 'merge') return target && target.id !== item.id && ['active', 'candidate'].includes(target.status) && fold(target.scope) === fold(item.scope) && target.category === item.category
+      ? { ...args, targetId: target.id, targetVersion: target.version } : null
+    return action === 'verify' || action === 'invalidate' ? args : null
+  }
   function draftEntries(entries, edits) {
     const current = new Map(entries.map(item => [item.id, item]))
     return Array.from(edits, ([id, edit]) => current.get(id) ?? { id, title: edit.title, missing: true })
@@ -68,7 +106,7 @@ function opcClient(send) {
     timer = clock.setTimeout(read, 1200)
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
-  return { call, repoArgs, latest, related, candidates, filterLibrary, draftEntries, settingsArgs, reviewArgs, watchReview }
+  return { call, repoArgs, latest, related, candidates, filterLibrary, filterFacts, factArgs, currentFact, knowledgeMode, migrationPlan, draftEntries, settingsArgs, reviewArgs, watchReview }
 }
 
 if (typeof window !== 'undefined') window.__ModuleLoader__.load({
@@ -76,7 +114,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
-    const { call, repoArgs, latest, related, candidates, filterLibrary, draftEntries, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
+    const { call, repoArgs, latest, related, candidates, filterLibrary, filterFacts, factArgs, currentFact, knowledgeMode, migrationPlan, draftEntries, settingsArgs, reviewArgs, watchReview } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
 .opc-dsh * {box-sizing:border-box;min-width:0}
@@ -231,6 +269,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .stats b {display:block;font-size:20px;font-weight:550;font-variant-numeric:tabular-nums}
 .opc-dsh .stats div {padding-left:12px;border-left:1px solid var(--line)}
 .opc-dsh .stats div:first-child {border:0;padding-left:0}
+.opc-dsh .migration {border-color:color-mix(in srgb,var(--brand) 32%,var(--line));background:var(--tint)}
+.opc-dsh .fact-preview {white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.opc-dsh .fact-warning {border-left:3px solid var(--warn);padding:5px 12px;white-space:pre-wrap}
+.opc-dsh .fact-pages {display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap}
 .opc-dsh .filters {display:grid;grid-template-columns:1fr minmax(120px,20%) minmax(120px,20%);gap:10px;align-items:end}
 .opc-dsh .review-actions {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .opc-dsh .review-record .record-top {align-items:center}
@@ -415,6 +457,9 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const date = at => at ? new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—'
     const labels = (t, key) => ({
       knowledge: t('业务知识','Knowledge'),
+      business: t('业务规则','Business'), architecture: t('系统架构','Architecture'), api: t('接口资料','API'),
+      data: t('数据资料','Data'), troubleshooting: t('排障经验','Troubleshooting'),
+      candidate: t('待核实','Candidate'), conflict: t('存在冲突','Conflict'), invalid: t('已失效','Invalid'),
       case: t('案例','Case'), playbook: t('手册','Playbook'), skill: t('领域技能','Skill'), project: t('项目经验','Project'),
       preference: t('用户偏好','Preference'), analysis: t('分析','Analysis'), iteration: t('迭代','Iteration'), delivery: t('交付','Delivery'),
       verified: t('已核实','Verified'), likely: t('可能','Likely'), unverified: t('待核实','Unverified'), stale: t('已失效','Stale'),
@@ -469,7 +514,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           ...[...sessionIds].reverse().map(sid => h('div', { className: 'split', key: sid },
             h('div', { className: 'space' }, muted(sessionInfo(sid)), h('code', null, sid)),
             btn(sid === latest(task) ? t('打开最近会话','Open latest') : t('打开','Open'), () => open(sid), blocked))),
-          muted(t('关联后，该会话会参与本任务的后续复盘。请核对会话，关联后无法在此解绑。', 'Linked sessions are included in future reviews and cannot be unlinked here. Check before linking.')),
+          muted(ui.mode !== 'legacy' ? t('仅用于任务管理。启用 V2 后工作区会话无需关联即可参与复盘，关联后无法在此解绑。','Linking is for task management only. V2 does not require task links. You cannot unlink here.') :
+            t('关联后，该会话会参与本任务的后续复盘。请核对会话，关联后无法在此解绑。', 'Linked sessions are included in future reviews and cannot be unlinked here. Check before linking.')),
           choices.length > 0 && select(t('本项目未关联的会话', 'Unlinked sessions in this project'),
             choices.some(s => s.sessionId === link) ? link : '', [['', t('从列表选择或在下方输入 ID', 'Select or enter ID below')],
               ...choices.map(s => [s.sessionId, `${sessionInfo(s.sessionId)} · ${s.sessionId}`])], setLink, blocked || !!busy),
@@ -477,8 +523,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             btn(linkLabel, () => run(linkLabel, 'linkSession', { id, sessionId: link.trim() }, out => {
               setLink(''); ui.notify(out.message || t('已关联', 'Linked'))
             }), blocked || !link.trim() || sessionIds.includes(link.trim()))),
-          strong(t('关联复盘','Related reviews')),
-          !reviews.length && muted(t('这项任务尚无复盘记录。', 'No reviews for this task yet.')),
+          ui.mode === 'legacy' && strong(t('关联复盘','Related reviews')),
+          ui.mode === 'legacy' && !reviews.length && muted(t('这项任务尚无复盘记录。', 'No reviews for this task yet.')),
           ...reviews.map(review => h('div', { className: 'split', key: review.id },
             h('div', { className: 'space' }, muted(date(review.at)), review.summary),
             btn(t('查看复盘','View review'), () => viewReview(review.id))))))
@@ -565,6 +611,192 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           results.length > count && btn(t('加载更多','Load more'), () => setCount(count + 12))))
     }
 
+    const modelNotice = t => t('运行模型复盘时，本项目所有会话（含 DSH 直接新建及历史会话）的内容和归档、相关知识将脱敏后分批发送给配置的模型提供商，按模型计费。过滤无法保证移除所有敏感信息。',
+      'Model reviews send redacted content from all project sessions (including direct DSH chats and history), archives and related knowledge in batches to the configured provider. Model charges apply. Sensitive content may remain.')
+    const stats = pairs => h('div', { className: 'stats' }, ...pairs.map(([label, value]) =>
+      h('div', { key: label }, h('small', null, label), h('b', null, value ?? '—'))))
+
+    function Migration({ ui, snap, modelSettings }) {
+      const { t, btn, blocked, root, run } = ui
+      const migration = snap.v2?.migration
+      if (!migration || !snap.configured) return null
+      const { ready, version, counts = {}, canRestore, warning } = migration
+      const { settings, job = {} } = snap.evolution
+      const disabled = blocked || job.running
+      const restore = t('恢复迁移前备份','Restore pre-migration backup')
+      const revert = canRestore && btn(restore, () => {
+        if (!window.confirm(`${root}\n${t('将恢复迁移前的资料及旧版任务复盘范围。V2 的后续修改与未保存草稿将不再可用，已发生的模型费用无法撤销。确认恢复？',
+          'Restore pre-migration data and task-only reviews? Later V2 changes and unsaved drafts will no longer be available. Charges cannot be reversed.')}`)) return
+        run(restore, 'restoreKnowledge', { confirm: true }, out => { ui.setEdits(new Map()); ui.notify(out?.message || t('备份已恢复','Backup restored')) })
+      }, disabled)
+      const issue = warning && h('p', { className: 'bad', role: 'alert' }, warning)
+      if (knowledgeMode(migration) === 'blocked') return h('section', { className: 'card panel' },
+        split(title(t('知识库暂不可用','Knowledge unavailable')), revert), issue || muted(t('请核对知识格式与迁移状态。','Check the knowledge format and migration status.')))
+      if (ready) return (issue || revert) && h('section', { className: 'card panel' }, split(title(t('知识库版本 · V2','Knowledge version · V2')), revert), issue)
+      const consent = knowledgeMode(migration) === 'consent'
+      const scope = consent ? t('项目已有 V2 知识库。当前 DSH 配置尚未授权处理这个项目的会话。','This project already uses V2. This DSH profile has not yet been authorized to process its sessions.') :
+        t('当前仅复盘工作台任务。启用 V2 后，知识按项目整理，普通 DSH 会话无需关联任务。',
+        'Currently only workbench tasks are reviewed. V2 reviews the project, including direct DSH chats without linked tasks.')
+      const plan = migrationPlan(settings, snap.daily, t)
+      const recall = t('启用后，相关项目知识（含待核实线索）可能自动提供给同项目普通 DSH 会话使用的模型，即使未配置或已停用复盘模型。',
+        'After enabling V2, project knowledge (including unverified leads) may automatically be sent to the models used by direct DSH chats in this project, even with no review model enabled.')
+      const migrate = consent ? t('在当前配置中启用 V2','Enable V2 for this profile') : t('备份并启用 V2','Back up and enable V2')
+      const backup = consent ? scope : t('先备份旧版资料，再停用旧版自动生成内容。原始会话和迭代档案保留。请先保存知识草稿。',
+        'Legacy data will be backed up and generated content retired. Original sessions and iteration archives are retained. Save any knowledge drafts first.')
+      return h('section', { className: 'card panel migration' }, split(title(consent ? migrate : t('将知识库升级到 V2','Upgrade project knowledge to V2')), pill(consent ? 'V2' : `V${version} → V2`)),
+        issue, !consent && muted(scope), !consent && row(...[['cases', t('案例','Cases')], ['reviews', t('复盘','Reviews')], ['preferences', t('偏好','Preferences')],
+          ['workflows', t('流程','Workflows')], ['skills', t('技能','Skills')], ['playbooks', t('手册','Playbooks')]].map(([key, label]) =>
+          h('span', { className: 'pill', key }, `${label} ${counts[key] ?? '—'}`))),
+        muted(backup), h('strong', { style: { whiteSpace: 'pre-line' } }, plan), muted(modelNotice(t)), muted(recall),
+        row(btn(migrate, () => {
+          if (!window.confirm([root, backup, plan, modelNotice(t), recall, `${migrate}?`].join('\n\n'))) return
+          run(migrate, 'migrateKnowledge', reviewArgs(snap, 'migrateKnowledge', { confirm: true }))
+        }, disabled || ui.edits.size > 0, true), btn(t('模型设置','Model settings'), modelSettings), revert))
+    }
+
+    function FactCard({ ui, item, facts }) {
+      const { btn, t, blocked, busy, run, field, edits, setEdits } = ui
+      const { id, text, status, title, scope, version, category } = item
+      const edit = edits.get(id)
+      const [show, setShow] = useState(!!edit)
+      const [merge, setMerge] = useState(false)
+      const [query, setQuery] = useState('')
+      const [selected, setSelected] = useState('')
+      const [history, setHistory] = useState(null)
+      useEffect(() => setHistory(null), [version])
+      const setEdit = draft => setEdits(prev => {
+        const next = new Map(prev)
+        if (draft) next.set(id, draft)
+        else next.delete(id)
+        return next
+      })
+      if (item.missing) return edit ? h('article', { className: 'card record library-record' }, strong(title),
+        muted(t('原条目已不存在。请先复制草稿。','Original unavailable. Copy the draft first.')),
+        h('textarea', { readOnly: true, rows: 6, value: edit.text, 'aria-label': t('草稿正文','Draft') }),
+        row(btn(t('丢弃草稿','Discard draft'), () => { if (window.confirm(t('确定丢弃？','Discard this draft?'))) setEdit(null) }))) : null
+      const choices = merge ? filterFacts(facts, { category, query }).filter(f => !edits.has(f.id) && factArgs(item, 'merge', null, f)).slice(0, 50) : []
+      const target = choices.find(f => f.id === selected)
+      const action = (key, label, message) => {
+        const args = factArgs(item, key, edit, target)
+        return btn(label, () => {
+          if (!args || (message && !window.confirm(`${title} · v${version}\n${message}`))) return
+          run(label, 'factAction', args, () => {
+            setEdit(null); setMerge(false); ui.notify(t('知识已更新','Knowledge updated'))
+          })
+        }, blocked || !args, key === 'edit' || key === 'merge')
+      }
+      const cancel = t('取消','Cancel')
+      return h('article', { className: 'card record library-record' },
+        split(row(pill(labels(t, category)), strong(title)), btn(show ? t('收起','Hide') : t('详情','Details'), () => setShow(!show), false, 'light')),
+        row(h('span', { className: `status ${status === 'active' ? 'active' : currentFact(item) ? 'planned' : ''}` }, labels(t, status)),
+          scope && pill(scope), item.userEdited && pill(t('人工维护','Manually maintained')), muted(`v${version} · ${date(item.updatedAt)}`)),
+        show ? content(text) : h('div', { className: 'fact-preview' }, text),
+        show && h('div', { className: 'stack' },
+          item.alternative && h('div', { className: 'fact-warning' }, strong(t('冲突提议：','Conflicting proposal: ')), item.alternative),
+          split(h('code', null, item.key), version > 1 && btn(history ? t('收起版本记录','Hide history') : t('版本记录','Version history'), () => {
+            if (history) setHistory(null)
+            else run(t('读取版本记录','Loading version history'), 'factHistory', { id }, setHistory)
+          }, blocked, 'light')),
+          history && inset(...history.map(f => h('div', { key: f.version },
+            muted(`v${f.version} · ${labels(t, f.status)} · ${date(f.updatedAt)}`), content(f.text))), !history.length && muted(t('没有旧版本。','No previous versions.'))),
+          item.aliases?.length > 0 && muted(item.aliases.join(' · ')),
+          edit ? inset(h('textarea', { 'aria-label': t('编辑正文','Edit content'), rows: 6, value: edit.text, maxLength: 2000,
+            disabled: !!busy || blocked, onChange: e => setEdit({ ...edit, text: e.target.value }) }),
+          muted(edit.version !== version || edit.original !== text ? t('原文已更新，无法直接保存。请复制草稿后重新核对。','Original changed. Copy your draft and check again before saving.') :
+            `${edit.text.length} / 2000 · ${t('保存将核实并启用正文、清除冲突提议，换行会合为空格。','Saving verifies and activates this text, clears conflicts and flattens line breaks.')}`),
+          row(action('edit', t('保存修改','Save changes')), btn(cancel, () => setEdit(null)))) : merge ? inset(
+            muted(t('合并后保留目标正文，当前条目标记为已替代。仅显示同类别、同范围且无草稿的前 50 条。', 'Keep the target text and supersede this entry. Showing up to 50 entries of the same category and scope without drafts.')),
+            field(t('筛选目标','Find target'), query, value => { setQuery(value); setSelected('') }),
+            select(t('合并至','Merge into'), target?.id || '', [['', t('选择保留的条目','Select entry to keep')], ...choices.map(f => [f.id, `${f.title} · ${f.key}`])], setSelected, !!busy || blocked),
+            target && content(target.text), row(action('merge', t('确认合并','Confirm merge'), t(`保留「${target?.title}」的正文，继续吗？`, `Keep the text of “${target?.title}”?`)), btn(cancel, () => setMerge(false)))) :
+            currentFact(item) && row(btn(t('编辑','Edit'), () => setEdit({ title, original: text, text, version }), blocked),
+              action('verify', t('核实正文','Verify text'), t('确认上方正文准确并使其生效？如有冲突提议，将以当前正文为准。','Verify and activate the current text, keeping it over any conflicting proposal?')),
+              btn(t('合并','Merge'), () => { setSelected(''); setQuery(''); setMerge(true) }, blocked),
+              action('invalidate', t('标记失效','Invalidate'), t('失效后将停止正常召回。确认继续？','Stop recalling this entry?')))))
+    }
+
+    function FactLibrary({ snap, ui, viewReviews, progress }) {
+      const { t, btn, field, edits } = ui
+      const { facts = [], usage = {}, migration } = snap.v2
+      const [filters, setFilters] = useState({ query: '', category: '', status: 'current' })
+      const [drafts, setDrafts] = useState(false)
+      const [page, setPage] = useState(0)
+      const pageStart = useRef(null)
+      const turnPage = value => {
+        setPage(value)
+        pageStart.current?.focus({ preventScroll: true })
+        pageStart.current?.scrollIntoView({ block: 'start' })
+      }
+      const viewingDrafts = drafts && edits.size > 0
+      const results = viewingDrafts ? draftEntries(facts, edits) : filterFacts(facts, filters)
+      const pages = Math.max(1, Math.ceil(results.length / 12)), current = Math.min(page, pages - 1)
+      const change = key => value => { setPage(0); setFilters({ ...filters, [key]: value }) }
+      const options = values => values.map(key => [key, labels(t, key)])
+      return h(React.Fragment, null,
+        h('section', { className: 'card panel' }, split(title(t('项目知识库','Project knowledge')), btn(t('查看复盘','View reviews'), viewReviews)),
+          migration.warning && h('p', { className: 'bad', role: 'alert' }, migration.warning),
+          row(strong(t('知识利用统计','Knowledge usage')), pill(usage.scope === 'memory' ? t('仅本次运行','This runtime only') : t('项目累计','Project totals'))),
+          stats([[t('自动召回','Automatic recall'), usage.automatic], [t('主动检索','Searches'), usage.searches], [t('详情读取','Reads'), usage.reads], [t('反馈','Feedback'), usage.feedback]]),
+          usage.feedback > 0 && row(pill(`${t('有帮助','Helpful')} ${usage.useful ?? '—'}`), pill(`${t('已过时','Outdated')} ${usage.outdated ?? '—'}`), pill(`${t('有误','Incorrect')} ${usage.incorrect ?? '—'}`)),
+          muted(t('同项目的普通 DSH 会话也可自动召回相关知识。停用复盘模型不会关闭召回。召回只表示提供过参考，不代表模型已引用或验证。',
+            'Direct DSH chats in this project can also recall relevant knowledge. Disabling model reviews does not turn off recall. Recall means information was offered, not necessarily cited or verified.')), progress),
+        h('section', { className: 'card panel' },
+          edits.size > 0 && split(muted(t('关闭工作台前请保存草稿。','Save drafts before closing.')), btn(viewingDrafts ? t('返回列表','Back to list') : t(`查看草稿 (${edits.size})`,`Drafts (${edits.size})`), () => { setDrafts(!viewingDrafts); setPage(0) })),
+          !viewingDrafts && h('div', { className: 'filters' }, field(t('搜索','Search'), filters.query, change('query'), t('标题、正文、别名、范围','Title, text, aliases, scope')),
+            select(t('分类','Category'), filters.category, [['', t('全部分类','All categories')], ...options(['business','architecture','api','data','troubleshooting','delivery','preference'])], change('category')),
+            select(t('状态','Status'), filters.status, [['current', t('未失效或替代','Current entries')], ['', t('全部状态','All states')], ...options(['active','candidate','conflict','invalid','superseded'])], change('status'))),
+          h('div', { ref: pageStart, tabIndex: -1, className: 'muted', 'aria-live': 'polite' }, results.length ? t(`共 ${results.length} 条 · 第 ${current + 1} 页`, `${results.length} entries · Page ${current + 1}`) : facts.length ? t('无匹配，请调整筛选条件。','No matches. Try a different filter.') : t('暂无知识，前往「复盘进化」分析工作区会话。','Open Reviews to analyze workspace sessions.')),
+          ...results.slice(current * 12, (current + 1) * 12).map(item => h(FactCard, { key: item.id, item, ui, facts })),
+          pages > 1 && h('div', { className: 'fact-pages' }, btn(t('上一页','Previous'), () => turnPage(current - 1), !current),
+            muted(`${current + 1} / ${pages}`), btn(t('下一页','Next'), () => turnPage(current + 1), current + 1 >= pages))))
+    }
+
+    function RunList({ t, runs = [] }) {
+      return runs.length ? h('div', { className: 'grid' }, ...runs.map((r, i) =>
+        h('article', { key: `${r.at}-${i}`, className: 'card record review-record' },
+          split(h('span', { className: `chip ${r.deep ? 'orange' : 'mint'}` }, icon(r.deep ? 'layers' : 'reviews', 14),
+            r.local ? t('本地扫描','Local scan') : r.full ? t('全部历史','Full history') : r.deep ? t('深度复盘','Deep review') :
+              r.deep === false ? t('增量复盘','Incremental review') : t('迁移导入','Migration import')), h('time', null, date(r.at))),
+          h('p', null, r.message),
+          row(...[[t('新增','Added'),r.added], [t('更新','Updated'),r.updated], [t('合并','Merged'),r.merged],
+            [t('未采纳','Rejected'),r.rejected], [t('冲突','Conflicts'),r.conflicts], [t('失效','Invalidated'),r.invalidated], [t('模型调用','Model calls'),r.calls]].map(([label, value]) =>
+            h('small', { key: label }, `${label} ${value ?? '—'}`)))))) :
+        h('div', { className: 'card empty' }, t('暂无复盘记录。','No reviews yet.'))
+    }
+
+    function WorkspaceReviews({ ui, snap, modelSettings, progress, draft }) {
+      const { t, btn, blocked, run } = ui
+      const { job = {}, settings } = snap.evolution
+      const { runtime: r = {} } = snap.v2
+      const scan = r.lastScanAt ? r : {}
+      const locked = blocked || job.running
+      const review = (label, deep, full = false) => btn(label, () => {
+        if (full && !window.confirm(`${ui.root}\n${settings.provider} / ${settings.model}\n${modelNotice(t)}\n${t('将重置处理进度，已处理的分片也会重新计费，仍受每日调用上限约束。确认重新分析全部历史？','Reset progress and reprocess all history? Previously processed chunks can be billed again. The daily limit still applies.')}`)) return
+        const args = reviewArgs(snap, 'reviewNow', deep)
+        if (full) args.full = true
+        run(label, 'reviewNow', args, () => {})
+      }, locked || !settings.model, full ? 'light' : !deep)
+      return h(React.Fragment, null,
+        h('section', { className: 'card panel' }, split(title(t('工作区复盘','Workspace reviews')), btn(t('模型设置','Model settings'), modelSettings, false, 'light')),
+          row(settings.model ? strong(`${settings.provider} / ${settings.model}`) : muted(t('请先在项目设置中保存模型。','Choose and save a model in Project settings.')),
+            settings.model && pill(settings.incremental ? t('自动增量已开启','Auto incremental on') : t('自动增量已关闭','Auto incremental off')),
+            settings.model && pill(snap.daily ? t('每日深度已开启','Daily deep review on') : t('每日深度已关闭','Daily deep review off'))),
+          draft && muted(t('本次使用已保存的配置，不含未保存的更改。','Reviews use saved settings, not draft changes.')),
+          muted(t('增量处理新增或变更的内容，深度复盘进一步对照项目知识。分片包括会话与归档，不等于会话数。','Incremental reviews process new or changed content. Deep reviews also compare project knowledge. Chunks include chats and archives; they are not session counts.')),
+          strong(t('最近一次扫描与处理','Latest scan and processing')),
+          muted(t('仅统计同目录的非空主会话，运行中的会话本轮暂缓。','Counts non-empty main sessions in this directory only. Running sessions are deferred.')),
+          !r.lastScanAt && !job.running && muted(t('尚未扫描。可先点击「扫描待办」查看本地统计。','Not scanned yet. Use Scan backlog to view local counts.')),
+          stats([[t('工作区会话','Sessions'),scan.total], [t('运行中暂缓','Deferred (running)'),scan.running], [t('未变化会话','Unchanged chats'),scan.unchanged], [t('今日调用 / 上限','Calls today / limit'),`${r.calls ?? '—'} / ${r.limit ?? settings.limit}`]]),
+          stats([[t('已处理分片','Processed chunks'),scan.processed], [t('待处理分片','Pending chunks'),scan.pending], [t('跳过来源','Skipped sources'),scan.skipped], [t('失败来源','Failed sources'),scan.failed]]),
+          row(muted(`${t('最近扫描','Last scan')} ${date(r.lastScanAt)}`), muted(`${t('最近调用模型','Last model call')} ${date(r.lastModelAt)}`), muted(`${t('最近知识变更','Last change')} ${date(r.lastChangeAt)}`)),
+          muted(modelNotice(t)),
+          row(review(t('增量复盘','Incremental review'), false), review(t('深度复盘','Deep review'), true),
+            btn(t('扫描待办（不调用模型）','Scan backlog (local only)'), () => run(t('扫描待办','Scan backlog'), 'consolidateNow'), locked),
+            review(t('重新分析全部历史','Reprocess all history'), true, true)), progress),
+        h(Migration, { ui, snap, modelSettings }),
+        h('section', { className: 'section' }, h('div', { className: 'section-head' }, title(t('复盘历史','Review history'))), h(RunList, { t, runs: r.runs })))
+    }
+
     function ModelSettings({ ui, snap, draft, setDraft }) {
       const { root, btn, t, run, blocked, busy } = ui
       const [models, setModels] = useState(null)
@@ -588,7 +820,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       if (settings.model && selected < 0) options.push(['-1', `${settings.provider} / ${settings.model}`])
       const disabled = blocked || !!busy || snap.evolution.job?.running
       const save = t('保存复盘设置','Save review settings')
-      const warning = t('复盘会将过滤后的会话、归档摘要及相关知识和反馈发给所选模型提供商，按模型计费。过滤不能保证移除所有敏感信息；失败或取消也可能占用额度。',
+      const warning = ui.mode !== 'legacy' ? modelNotice(t) : t('复盘会将过滤后的会话、归档摘要及相关知识和反馈发给所选模型提供商，按模型计费。过滤不能保证移除所有敏感信息；失败或取消也可能占用额度。',
         'Filtered session and archive summaries, related knowledge and feedback go to the selected provider and may incur charges. Sensitive content may remain. Failed or cancelled calls can count toward the limit.')
       const switchRow = (label, checked, onChange, disabled) => h('label', { className: 'switch-row' },
         h('span', { className: 'switch-copy' }, label),
@@ -612,7 +844,9 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             settings.model && selected < 0 && h('p', { className: 'muted' }, t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),
         !args && h('p', { className: 'bad' }, t('请输入 1 到 100 的整数。','Enter an integer between 1 and 100.')),
         switchRow(t('自动增量复盘', 'Automatic incremental reviews'), settings.incremental, incremental => change({ incremental }), disabled || !settings.model),
-        muted(t('AI 只保留证据充分的建议，来源核对通过后自动应用。可在复盘历史中回滚。', 'Only AI recommendations backed by checked sources are applied automatically. Roll back from review history.')),
+        muted(ui.v2 ? t('工作区会话无需绑定任务。可在知识库核实、编辑、合并或标记失效。','No task links are needed. Verify, edit, merge or invalidate entries in Knowledge.') :
+          ui.mode !== 'legacy' ? t('工作区复盘尚未启用，请前往知识库检查。','Workspace reviews are not enabled. Check Knowledge.') :
+          t('当前仅复盘工作台任务。可在知识库中启用覆盖全部项目会话的 V2。','Only workbench tasks are reviewed. Enable V2 in Knowledge to include all project sessions.')),
         h('div', { className: 'end' },
           draft && btn(t('放弃更改', 'Discard'), () => setDraft(null)),
           btn(save, () => {
@@ -624,7 +858,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             if (checked && current.model && !window.confirm(t('每日整理会同时调用已保存的模型进行深度复盘，是否启用？','Also run deep reviews with the saved model every day?'))) return
             run(t('设置每日整理','Schedule daily consolidation'), 'setDaily', reviewArgs(snap, 'setDaily', checked))
           }, disabled),
-          h('p', { className: 'muted' }, t('立即保存。未选模型时仅本地整理；选定模型后每日深度复盘失败会在当天约 30 分钟后补跑一次，仍受调用上限约束。主动取消不补跑。', 'Saved immediately. Local only without a model. A failed daily deep review may retry once after 30 minutes on the same day, within the call limit. No retry after cancellation.'))))
+          h('p', { className: 'muted' }, ui.v2 ? t('立即保存。模型复盘受每日调用上限约束，失败或取消也可能占用额度。','Saved immediately. Reviews respect the daily limit. Failed or cancelled calls may count toward it.') :
+            t('立即保存。未选模型时仅本地整理；选定模型后每日深度复盘失败会在当天约 30 分钟后补跑一次，仍受调用上限约束。主动取消不补跑。', 'Saved immediately. Local only without a model. A failed daily deep review may retry once after 30 minutes on the same day, within the call limit. No retry after cancellation.'))))
     }
 
     function About({ snap, t }) {
@@ -707,6 +942,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const [cancelling, setCancelling] = useState(false)
         const [pollError, setPollError] = useState(null)
         const [pollTick, setPollTick] = useState(0)
+        const [resultsFor, setResultsFor] = useState('')
         const [count, setCount] = useState(6)
         const [session, setSession] = useState('')
         const settingRefs = useRef({})
@@ -724,7 +960,11 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           setActiveSetting(id)
           setSettingTick(tick => tick + 1)
         }
-        const { job = {}, history = [], settings = {} } = snap?.evolution || {}
+        const { job = {}, settings = {} } = snap?.evolution || {}
+        const mode = knowledgeMode(snap?.v2?.migration)
+        const v2 = mode === 'workspace'
+        const history = mode === 'legacy' ? snap?.evolution?.history || [] : []
+        const runs = v2 ? snap.v2.runtime?.runs || [] : []
         const tasks = snap?.tasks || []
         const tabs = [['home', t('工作台','Workbench')], ['library', t('知识库','Knowledge')], ['reviews', t('复盘进化','Reviews')], ['settings', t('项目设置','Project settings')]]
         const go = key => {
@@ -746,7 +986,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           h('input', { value, placeholder, spellCheck: false, autoComplete: 'off', disabled: !!busy || disabled, onChange: e => update(e.target.value) }))
         const toggle = (label, checked, change, title, disabled = blocked) => h('label', { key: title || label, className: 'chip', title },
           h('input', { type: 'checkbox', checked: !!checked, disabled: !!busy || disabled, onChange: e => change(e.target.checked) }), label)
-        const ui = { t, btn, field, toggle, blocked, busy, notify, run, root, edits, setEdits }
+        const ui = { t, btn, field, toggle, blocked, busy, notify, run, root, edits, setEdits, mode, v2 }
         async function refresh(signal, reset = false) {
           const next = await call('snapshot', undefined, root, signal)
           if (!alive.current || signal?.aborted) return
@@ -756,6 +996,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             setUrl(''); setInput(''); setSession(''); setTest('test'); setProd('prod')
             setReviewId(''); setPinned(''); setPendingOnly(false); setDraft(null); setCount(6); setTab('home')
             if (viewport.current) viewport.current.scrollTop = 0
+          } else if (mode !== 'blocked' && knowledgeMode(next.v2?.migration) !== 'blocked' && mode !== knowledgeMode(next.v2?.migration)) {
+            setEdits(new Map()); setReviewId(''); setPinned(''); setPendingOnly(false)
           }
           setAgents(null)
           if (next.evolution?.job?.running) setPollTick(tick => tick + 1)
@@ -768,7 +1010,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           return () => { alive.current = false; ctrl.abort() }
         }, [])
         useEffect(() => {
-          if (tab === 'reviews') run(t('刷新复盘记录','Refreshing reviews'), 'snapshot')
+          if (tab === 'reviews' || tab === 'library') run(t('刷新项目资料','Refreshing project data'), 'snapshot')
         }, [tab])
         useEffect(() => {
           if (tab !== 'settings' || !snap) return
@@ -799,14 +1041,21 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           return watchReview(root, next => {
             setPollError(null)
             setSnap(prev => prev.workspace !== root ? prev : { ...prev, evolution: { ...prev.evolution, job: next } })
-            if (!next.running && !lock.current) run(t('读取复盘结果','Loading review results'), 'snapshot')
+            if (!next.running) setResultsFor(root)
           }, (error, delay) => setPollError({ message: error.message, delay }), window)
         }, [root, job.running, lang, pollTick])
+        // A simultaneous read-only action may release the lock without refreshing the snapshot.
+        useEffect(() => {
+          if (!resultsFor || busy || lock.current) return
+          setResultsFor('')
+          if (resultsFor === root) run(t('读取复盘结果','Loading review results'), 'snapshot')
+        }, [resultsFor, root, busy])
         // Cancellation must stay available even if a repository operation is pending.
         async function cancelReview() {
           setCancelling(true)
           try {
             const next = await call('cancelReview', undefined, root)
+            if (alive.current && !next.running) setResultsFor(root)
             if (alive.current) setSnap(prev => prev.workspace !== root || !prev.evolution.job.running ? prev :
               { ...prev, evolution: { ...prev.evolution, job: next } })
           } catch (error) {
@@ -824,7 +1073,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
               completed = true
               if (after) after(out)
               else notify(out?.message || `${label} · ${t('完成', 'Done')}`)
-              if (method === 'getAgentsMd' || method === 'getIndex') return
+              if (method === 'getAgentsMd' || method === 'getIndex' || method === 'factHistory') return
               if ((method === 'reviewNow' || method === 'cancelReview') && out.running) {
                 setSnap(prev => ({ ...prev, evolution: { ...prev.evolution, job: out } }))
                 return
@@ -848,7 +1097,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             icon('plug', 17), t('连接器', 'Connectors'), h('strong', null, new Set(Object.values(snap.connectors || {}).filter(Boolean)).size)),
           h('button', { type: 'button', className: `metric ${job.error || pollError ? 'bad' : pending ? 'pending' : ''}`, onClick: () => viewReview(''), title: pollError?.message || job.error || job.stage || t('查看复盘进化', 'View reviews') },
             icon('clock', 17), pollError ? t('复盘状态未知', 'Status unknown') : job.running ? t('复盘中', 'Reviewing') : job.error ? t('复盘失败', 'Review failed') : pending ? t(`${pending} 条历史待确认`, `${pending} legacy pending`) :
-              !settings.model ? t('模型复盘未启用', 'Model off') : t('复盘空闲', 'Review idle')))
+              mode === 'consent' ? t('V2 待授权','V2 needs consent') : mode === 'blocked' ? t('知识库暂不可用','Knowledge unavailable') :
+                !settings.model ? t('模型复盘未启用', 'Model off') : t('复盘空闲', 'Review idle')))
         const tabIcon = { home: 'home', library: 'library', reviews: 'reviews', settings: 'settings' }
         const settingsNav = (active, goSection) => h('nav', { className: 'side card', 'aria-label': t('项目设置目录', 'Project settings sections') },
           ...[['workspace', 'folder', t('工作空间', 'Workspace')], ['repos', 'repo', t('代码仓库', 'Repositories')],
@@ -909,7 +1159,12 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           job.error ? h('p', { className: 'bad', role: 'alert' }, job.error) : job.stage && h('p', { className: 'muted' }, job.stage)
         const setting = (id, content) => h('div', { tabIndex: -1, ref: node => { settingRefs.current[id] = node } }, content)
         const nav = settingsNav(activeSetting, scrollToSection)
+        const modelSettings = () => { go('settings'); scrollToSection(snap.configured ? 'model' : 'workspace') }
+        const migration = snap.configured && !v2 && snap.v2?.migration && h(Migration, { snap, ui, modelSettings })
+        if (!v2 && mode !== 'legacy' && (tab === 'reviews' || tab === 'library')) return wrap(migration, progress)
         if (tab === 'home') return wrap(
+          mode !== 'legacy' ? migration : migration && h('div', { className: 'card blocked-banner migration' }, muted(t('当前仅复盘工作台任务。启用 V2 后可覆盖此项目的全部 DSH 会话。','Reviews are task-only. Enable V2 to include all DSH sessions in this project.')),
+            btn(t('查看升级方案','Review upgrade'), () => go('library'), blocked, 'secondary')),
           h('section', { className: 'card composer' },
             h('h2', null, icon('edit', 20), h('label', { htmlFor: 'opc-draft' }, t('新任务', 'New task'))),
             h('textarea', { id: 'opc-draft', value: input, maxLength: 30000, 'aria-label': t('问题或需求', 'Question or request'), rows: 3, disabled: blocked || !!busy, onChange: e => setInput(e.target.value),
@@ -926,24 +1181,26 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                 h('div', { className: 'card empty' }, t('从上方发起分析或迭代，之后可以在这里继续。', 'Start an analysis or iteration above to continue it here later.')),
               tasks.length > count && h('div', { className: 'end', style: { marginTop: '14px' } }, btn(t('更多任务', 'More tasks'), () => setCount(count + 6)))),
             h('section', { className: 'section' },
-              h('div', { className: 'section-head' }, h('h2', null, icon('reviews', 20), t('最近复盘', 'Recent reviews'), h('span', { className: 'count' }, history.length)),
+              h('div', { className: 'section-head' }, h('h2', null, icon('reviews', 20), t('最近复盘', 'Recent reviews'), h('span', { className: 'count' }, v2 ? runs.length : history.length)),
                 h('button', { type: 'button', className: 'link-button', onClick: () => viewReview('') }, t('全部复盘', 'All reviews'), icon('arrow', 15))),
               progress && h('div', { style: { marginBottom: '14px' } }, progress),
+              v2 ? h(RunList, { t, runs: runs.slice(0, 4) }) :
               history.length ? h('div', { className: 'grid' }, ...history.slice(0, 4).map(r => h('div', { key: r.id, style: { display: 'contents' } }, h(ReviewCard, { ui, review: r, tasks, running: job.running, show: false, toggle: () => viewReview(r.id) })))) :
                 h('div', { className: 'card empty' }, t('暂无记录。可在「复盘进化」查看如何开始。', 'No reviews yet. Open Reviews to get started.')))))
-        if (tab === 'library') return wrap(h(Library, { snap, ui }))
+        if (tab === 'library') return wrap(migration, v2 ? h(FactLibrary, { snap, ui, progress, viewReviews: () => viewReview('') }) : h(Library, { snap, ui }))
         if (tab === 'reviews') {
+          if (v2) return wrap(h(WorkspaceReviews, { snap, ui, modelSettings, progress, draft }))
           const review = (deep, label) => btn(label, () => run(label, 'reviewNow', reviewArgs(snap, 'reviewNow', deep), () => {
             setPinned(''); setReviewId(''); setPendingOnly(false)
           }), blocked || job.running || !settings.model, !deep)
           const selected = history.find(r => r.id === pinned)
           const records = pendingOnly ? history.filter(r => r.changes.some(c => c.status === 'pending')) :
             selected ? [selected, ...history.filter(r => r !== selected)] : history
-          return wrap(
+          return wrap(migration,
             h('section', { className: 'card panel' },
               h('div', { className: 'split' }, h('h2', null, icon('reviews', 20), t('复盘进化', 'Reviews')),
                 btn(snap.configured ? t('模型设置', 'Model settings') : t('设置工作空间', 'Set workspace'),
-                  () => { go('settings'); scrollToSection(snap.configured ? 'model' : 'workspace') }, false, 'light')),
+                  modelSettings, false, 'light')),
               h('p', null, settings.model ? `${settings.provider} / ${settings.model} · ${t('每日调用上限', 'Daily limit')} ${settings.limit} · ${t('确定性建议核对来源后自动应用，可在历史中回滚', 'Evidence-backed suggestions are applied automatically. Roll back from history.')}` :
                 t('请先在项目设置中选择并保存 DSH 复盘模型。', 'Choose and save a DSH model in Project settings first.')),
               draft && h('p', { className: 'muted' }, t('存在未保存的复盘设置，本次使用已保存的配置。', 'Unsaved changes are not used. Reviews use the saved settings.')),

@@ -13,7 +13,7 @@ const { ensureSkeleton } = require('../src/workspace.js')
 const { saveReview } = require('../src/memory.js')
 const ctx=new Context()
 let endpoint
-ctx.provide('systemPrompt',{section:()=>()=>{},tools:()=>()=>{},getSectionOrder:()=>1})
+ctx.provide('systemPrompt',{section:()=>()=>{},context:()=>()=>{},tools:()=>()=>{},getSectionOrder:()=>1})
 ctx.provide('webServer',{register(route){assert.equal(endpoint,undefined);endpoint=route;return ()=>{endpoint=undefined}}})
 ctx.provide('agents',{list:()=>[]})
 ctx.provide('workingDirectory',{get:s=>s.cwd})
@@ -46,6 +46,21 @@ async function checkModel() {
     const options = { llm, cwd, batch, settings:{ provider, model, limit:3 }, save:x=>saveReview(cwd,x) }
     await runReview(options); await runReview(options)
     assert.equal(calls,1)
+    const { migrateWorkspace } = require('../src/migration.js')
+    const { projectReviews, importPreserved, runtimeInfo } = require('../src/project-reviews.js')
+    migrateWorkspace(cwd); importPreserved(cwd)
+    const record = { workspace:cwd, knowledgeV2:true, review:options.settings }
+    const ctl = ctx.get('sessionController')
+    ctl.list = async () => ({ items:[{ cwd, sessionId:'direct', updatedAt:1 }] })
+    ctl.events = async () => ({ records:[{ event:{ seq:1, time:1, type:'user/message',
+      data:{ source:{kind:'user'}, content:[{type:'text',text:'检查普通会话'}] } } }], cursor:1 })
+    const reviews = projectReviews(ctx, { get: () => record }, new AbortController().signal)
+    for (let i=0;i<2;i++) {
+      reviews.start(record)
+      assert.equal((await reviews.wait(cwd)).failed,false)
+    }
+    assert.equal(calls,2)
+    assert.equal(runtimeInfo(record).calls,2)
     console.log('DSH LLM service: isolated local adapter, stream and incremental skip OK.')
   } finally {
     unregister()
@@ -70,17 +85,31 @@ async function check(){
     assert.equal(endpoint,undefined)
     assert.equal((await ctx.get('skills').list()).length,0)
   }
-  const agent={id:"example",session:{cwd:'/unused'}}
+  const prefix=join(realpathSync(tmpdir()), 'opc-scope-'), cwd=mkdtempSync(prefix)
+  ensureSkeleton(cwd)
+  const agent={id:'example',session:{cwd,header:{cwd}}}
   const scope=r('@deepseek-ai/dsh-scope').createScope(ctx,agent)
   agent.ctx=scope.ctx
-  const bind=require('../src/task-tools.js').scopedTools(ctx,'/unused',async()=>[])
+  const bind=require('../src/task-tools.js').scopedTools(ctx,cwd,async()=>[])
   try {
-    await bind(agent,{workspace:'/unused',kind:'analysis',connectors:[],folder:'a'})
+    await bind(agent,{workspace:cwd,kind:'analysis',connectors:[],folder:'a'})
     const tools=ctx.get('tools')
     assert.equal(tools.checkGuards({agent,name:'wb_recall'}),undefined)
     assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_')).length,4)
     assert.equal(tools.getAll({}).filter(t=>t.name.startsWith('wb_')).length,0)
-  } finally { await scope.dispose() }
+    require('../src/migration.js').migrateWorkspace(cwd)
+    await bind.refresh(cwd)
+    assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_')).length,0)
+    ctx.get('agents').list=()=>[agent]
+    const refresh=require('../src/recall.js').registerRecall(ctx,path=>path===cwd)
+    await refresh(); await tick()
+    assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_knowledge_')).length,6)
+    assert.equal(tools.getAll({}).filter(t=>t.name.startsWith('wb_')).length,0)
+  } finally {
+    await scope.dispose()
+    assert.equal(realpathSync(cwd),cwd); assert.ok(cwd.startsWith(prefix))
+    rmSync(cwd,{recursive:true})
+  }
   assert.equal(ctx.get('tools').getAll(agent).filter(t=>t.name.startsWith('wb_')).length,0)
   console.log('Cordis: two activation/disposal cycles OK; 2 skills resolved; no leaked routes or global tools.')
 }

@@ -14,7 +14,7 @@ const stat = file => lstatSync(file, { throwIfNoEntry: false })
 
 // Only follow real directories; revalidate after every asynchronous model/save boundary.
 function stateFile(cwd) {
-  workspaceFormat(cwd)
+  if (workspaceFormat(cwd) === 2) throw Error('旧版复盘已停用')
   const wb = join(cwd, '.workbench'), dir = join(wb, 'evolution')
   if (!stat(wb)?.isDirectory()) throw Error('工作台目录无效')
   if (!stat(dir)) mkdirSync(dir, { mode: 0o700 })
@@ -43,8 +43,8 @@ function persist(cwd, state) {
 }
 
 // Minimize before sending. Drop sensitive lines rather than trying to guess value boundaries.
-const sensitive = /密码|口令|密钥|令牌|身份证|手机号|密码串|authorization|bearer\s|(?:pass(?:word|wd)?|secret|token|api[-_ ]?key|access[-_ ]?key|cookie|private[-_ ]?key|credential)["'\s]*[:=]|password|secret|api[-_ ]?key|private[-_ ]?key|token\b|\bsk-[\w-]+|[\w+/=-]{32,}|\d{7,}|[\w.+-]+@[\w.-]+|(?:https?|mysql|redis|postgres(?:ql)?):\/\/|\/Users\/|\/home\/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:select|insert|update|delete)\b.+\b(?:from|into|set)\b/iu
-function clean(value, size = 400) {
+export const sensitive = /密码|口令|密钥|令牌|身份证|手机号|密码串|authorization|bearer\s|(?:pass(?:word|wd)?|secret|token|api[-_ ]?key|access[-_ ]?key|cookie|private[-_ ]?key|credential)["'\s]*[:=]|password|secret|api[-_ ]?key|private[-_ ]?key|token\b|\bsk-[\w-]+|[\w+/=-]{32,}|\d{7,}|[\w.+-]+@[\w.-]+|(?:https?|mysql|redis|postgres(?:ql)?):\/\/|\/Users\/|\/home\/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:select|insert|update|delete)\b.+\b(?:from|into|set)\b/iu
+export function clean(value, size = 400) {
   if (typeof value !== 'string') return ''
   if (value.includes('-----BEGIN') || value.includes('-----END')) return ''
   return value.split(/\r?\n/u).filter(s => s.length < 3000 && !sensitive.test(s))
@@ -161,13 +161,13 @@ export async function abortable(promise, signal) {
   finally { signal.removeEventListener('abort', abort) }
 }
 
-async function generate(llm, settings, payload, signal, usage) {
+export async function streamReview(llm, settings, payload, signal, usage, instruction) {
   let raw = '', completed = false, streamed = false
   const idle = new AbortController()
   signal = AbortSignal.any([signal, idle.signal])
   let stream, timer, ended = false
   try {
-    const data = { provider: settings.provider, model: settings.model, signal, system, maxTokens: 3200,
+    const data = { provider: settings.provider, model: settings.model, signal, system: instruction, maxTokens: 3200,
       messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }] }
     stream = llm.stream(data)[Symbol.asyncIterator]()
     while (true) {
@@ -197,7 +197,7 @@ async function generate(llm, settings, payload, signal, usage) {
   }
   signal.throwIfAborted()
   if (!completed) throw Error('模型未正常结束，未应用复盘结果')
-  return validate(raw, payload.tasks)
+  return raw
 }
 
 // Ignore a review's own automatic output until it receives feedback or human edits.
@@ -263,7 +263,8 @@ export async function runReview({ llm, cwd, batch, settings, deep = false, signa
       const timeout = AbortSignal.timeout(120000)
       let result
       try {
-        result = await generate(llm, settings, { deep, tasks: group, previous: prior, library: known }, AbortSignal.any([signal, timeout]), usage)
+        const raw = await streamReview(llm, settings, { deep, tasks: group, previous: prior, library: known }, AbortSignal.any([signal, timeout]), usage, system)
+        result = validate(raw, group)
       } finally {
         state.inputTokens = count(state.inputTokens) + usage.inputTokens
         state.outputTokens = count(state.outputTokens) + usage.outputTokens

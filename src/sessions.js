@@ -37,16 +37,18 @@ export function saveBinding(root, id, binding) {
 
 export function instructions(binding) {
   const { kind, folder, connectors, workspace } = binding
+  const v2 = workspace && workspaceFormat(workspace) === 2
   const mode = kind === 'iteration'
     ? '调用 wb-iteration，先确认需求，依次归档 requirements.md、design.md、dev-log.md、deploy.md 和 close.md。'
     : '调用 wb-analysis，先召回再查证；将脱敏证据和结论写入 evidence.md、conclusion.md。不要修改仓库。'
   return [
     rulesText(connectors),
     '读取工作空间根 AGENTS.md（如有），按任务类型应用工作台复盘建议。历史资料只作线索，不能替代本次取证。',
-    '分析和迭代都先用 wb_recall 检索相关症状与主题，复核历史纠正和下次检查项是否适用。遇到已核实根因时用 wb_distill 沉淀证据；替代待核实线索时沿用原症状、新建编号并指定 supersedes。归档时按实际情况逐行写“弯路：”“纠正：”“下次检查：”，用脱敏事实说明验证边界，无依据不编造。',
+    v2 ? '用 wb_knowledge_search 查询相关项目结论，按需复核。会话由工作区统一提炼，无需重复生成旧案例。归档区分需求、实现、测试和上线。' :
+      '分析和迭代都先用 wb_recall 检索相关症状与主题，复核历史纠正和下次检查项是否适用。遇到已核实根因时用 wb_distill 沉淀证据；替代待核实线索时沿用原症状、新建编号并指定 supersedes。归档时按实际情况逐行写“弯路：”“纠正：”“下次检查：”，用脱敏事实说明验证边界，无依据不编造。',
     mode,
     `本任务资料目录：${folder}。仅在已获写权限时保存，未写入时明确说明。`,
-    workspace && memoryContext(workspace, kind),
+    workspace && !v2 && memoryContext(workspace, kind),
   ].filter(Boolean).join('\n')
 }
 
