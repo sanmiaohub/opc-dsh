@@ -39,8 +39,8 @@ export function instructions(binding) {
   const { kind, folder, connectors, workspace } = binding
   const v2 = workspace && workspaceFormat(workspace) === 2
   const mode = kind === 'iteration'
-    ? '调用 wb-iteration，先确认需求，依次归档 requirements.md、design.md、dev-log.md、deploy.md 和 close.md。'
-    : '调用 wb-analysis，先召回再查证；将脱敏证据和结论写入 evidence.md、conclusion.md。不要修改仓库。'
+    ? '调用 wb-iteration，先确认需求与设计，再在 .workbench/iterations/<id>/repos/ 的独立 Git 仓库副本中开发（不要用共享主仓库分支的 git worktree）。禁止修改、切换或创建分支、提交、推送工作空间里的主仓库，主仓库只保留生产分支。依次归档 requirements.md、design.md、dev-log.md、deploy.md 和 close.md。'
+    : '调用 wb-analysis，先召回再查证；将脱敏证据和结论写入 evidence.md、conclusion.md。只读分析，禁止修改、切换或创建分支、提交或推送任何仓库。用户转而要求修复、开发或继续改时，停止只读分析并转为创建迭代：调用 wb-iteration，在 .workbench/iterations/<id>/repos/ 的独立工作副本中开发，不得原地改工作空间主仓库。'
   return [
     rulesText(connectors),
     '读取工作空间根 AGENTS.md（如有），按任务类型应用工作台复盘建议。历史资料只作线索，不能替代本次取证。',
