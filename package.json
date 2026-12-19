@@ -1,6 +1,6 @@
 {
   "name": "@opc/dsh-workbench",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": true,
   "scripts": {
     "test": "node --test test/*.test.js",
@@ -11,7 +11,7 @@
     "dsh": "^0.3.0-rc.2"
   },
   "type": "module",
-  "description": "OPC 产研工作台：在 DSH 原生会话中分析问题、迭代开发，管理项目知识并通过复盘进化改进工作流程。",
+  "description": "OPC 产研工作台：在 DSH 会话中分析问题、迭代开发，每日或按需复盘，自动验证并归纳可复用的项目知识。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -21,7 +21,6 @@
   "files": [
     "index.js",
     "client.js",
-    "architecture.html",
     "CHANGELOG.md",
     "checks",
     "test",

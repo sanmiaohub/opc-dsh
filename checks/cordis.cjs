@@ -7,10 +7,9 @@ const host=require('../index.js')
 const { mkdtempSync, realpathSync, rmSync } = require('node:fs')
 const { join } = require('node:path')
 const { tmpdir } = require('node:os')
-const { runReview } = require('../src/engine.js')
+const { ensureKnowledge } = require('../src/migration.js')
 const { models } = require('../src/reviews.js')
 const { ensureSkeleton } = require('../src/workspace.js')
-const { saveReview } = require('../src/memory.js')
 const ctx=new Context()
 let endpoint
 ctx.provide('systemPrompt',{section:()=>()=>{},context:()=>()=>{},tools:()=>()=>{},getSectionOrder:()=>1})
@@ -42,26 +41,21 @@ async function checkModel() {
   try {
     assert.deepEqual((await models(llm)).models, [{ provider, model }])
     ensureSkeleton(cwd)
-    const batch = { tasks: [{ id:'one', kind:'analysis', sessions:[{ id:'chat', users:['检查一个问题'] }] }] }
-    const options = { llm, cwd, batch, settings:{ provider, model, limit:3 }, save:x=>saveReview(cwd,x) }
-    await runReview(options); await runReview(options)
-    assert.equal(calls,1)
-    const { migrateWorkspace } = require('../src/migration.js')
-    const { projectReviews, importPreserved, runtimeInfo } = require('../src/project-reviews.js')
-    migrateWorkspace(cwd); importPreserved(cwd)
-    const record = { workspace:cwd, knowledgeV2:true, review:options.settings }
+    const { projectReviews, runtimeInfo } = require('../src/project-reviews.js')
+    ensureKnowledge(cwd)
+    const record = { workspace:cwd, knowledgeV2:true, review:{provider, model, limit:3} }
     const ctl = ctx.get('sessionController')
     ctl.list = async () => ({ items:[{ cwd, sessionId:'direct', updatedAt:1 }] })
     ctl.events = async () => ({ records:[{ event:{ seq:1, time:1, type:'user/message',
-      data:{ source:{kind:'user'}, content:[{type:'text',text:'检查普通会话'}] } } }], cursor:1 })
-    const reviews = projectReviews(ctx, { get: () => record }, new AbortController().signal)
+      data:{ source:{kind:'user'}, content:[{type:'text',text:'以后默认先给结论。'}] } } }], cursor:1 })
+    const profile = join(cwd, 'isolated-profile')
+    const reviews = projectReviews(ctx, { get: () => record }, new AbortController().signal, profile)
     for (let i=0;i<2;i++) {
       reviews.start(record)
       assert.equal((await reviews.wait(cwd)).failed,false)
     }
-    assert.equal(calls,2)
-    assert.equal(runtimeInfo(record).calls,2)
-    const profile = join(cwd, 'isolated-profile')
+    assert.equal(calls,1)
+    assert.equal(runtimeInfo(record).calls,1)
     require('../src/config.js').openConfig(profile).save({ ...record, daily:false }, cwd)
     const workbench = host.createWorkbench(ctx, profile)
     const call = (method,args) => workbench.invoke({method, args, workspace:cwd})
@@ -72,9 +66,9 @@ async function checkModel() {
       assert.equal(job.running,true)
       for(let i=0;i<1000 && (await call('reviewStatus')).running;i++) await tick()
       assert.equal((await call('reviewStatus')).running,false)
-      assert.equal(calls,3)
+      assert.equal(calls,2)
       assert.equal(runtimeInfo(record).lastBackup,job.backup)
-      assert.equal(runtimeInfo(record).calls,3)
+      assert.equal(runtimeInfo(record).calls,2)
     } finally { await workbench.close() }
     console.log('DSH LLM service: isolated local adapter, stream, incremental skip and rebuild OK.')
   } finally {
@@ -87,7 +81,8 @@ async function check(){
   await tick()
   await checkModel()
   for(let i=0;i<2;i++){
-    const f=ctx.plugin(host,{})
+    const prefix=join(realpathSync(tmpdir()), 'opc-activation-'), isolated=mkdtempSync(prefix)
+    const f=ctx.plugin({...host, apply:local=>{ host.install(local, isolated) }},{})
     await tick()
     try {
       assert.equal(endpoint?.path,'/opc-workbench/api')
@@ -96,7 +91,11 @@ async function check(){
       assert.deepEqual(items.map(s=>s.name).sort(),['wb-analysis','wb-iteration'])
       for(const item of items) assert.ok((await skills.get(item.name)).content.length>100)
       assert.equal(ctx.get('tools').getAll().filter(t=>t.name.startsWith('wb_')).length,0)
-    } finally { await f.dispose() }
+    } finally {
+      await f.dispose()
+      assert.equal(realpathSync(isolated),isolated); assert.ok(isolated.startsWith(prefix))
+      rmSync(isolated,{recursive:true})
+    }
     assert.equal(endpoint,undefined)
     assert.equal((await ctx.get('skills').list()).length,0)
   }
@@ -105,20 +104,16 @@ async function check(){
   const agent={id:'example',session:{cwd,header:{cwd}}}
   const scope=r('@deepseek-ai/dsh-scope').createScope(ctx,agent)
   agent.ctx=scope.ctx
-  const bind=require('../src/task-tools.js').scopedTools(ctx,cwd,async()=>[])
+  const bind=require('../src/task-tools.js').scopedTools(ctx,cwd)
   try {
     await bind(agent,{workspace:cwd,kind:'analysis',connectors:[],folder:'a'})
     const tools=ctx.get('tools')
-    assert.equal(tools.checkGuards({agent,name:'wb_recall'}),undefined)
-    assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_')).length,4)
-    assert.equal(tools.getAll({}).filter(t=>t.name.startsWith('wb_')).length,0)
-    require('../src/migration.js').migrateWorkspace(cwd)
-    await bind.refresh(cwd)
+    ensureKnowledge(cwd)
     assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_')).length,0)
     ctx.get('agents').list=()=>[agent]
     const refresh=require('../src/recall.js').registerRecall(ctx,path=>path===cwd)
     await refresh(); await tick()
-    assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_knowledge_')).length,6)
+    assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('wb_knowledge_')).length,5)
     assert.equal(tools.getAll({}).filter(t=>t.name.startsWith('wb_')).length,0)
   } finally {
     await scope.dispose()
@@ -128,4 +123,4 @@ async function check(){
   assert.equal(ctx.get('tools').getAll(agent).filter(t=>t.name.startsWith('wb_')).length,0)
   console.log('Cordis: two activation/disposal cycles OK; 2 skills resolved; no leaked routes or global tools.')
 }
-check().catch(e=>{console.error(e.message);process.exitCode=1}).finally(async()=>{for(const f of base.reverse())await f.dispose()})
+check().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{for(const f of base.reverse())await f.dispose()})

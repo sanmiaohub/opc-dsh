@@ -118,6 +118,20 @@ function publicName(server, tool) {
   return name === joined && name.length <= 64 ? name : `${name.slice(0, 51)}_${hash(`${server}\0${tool}`).slice(0, 12)}`
 }
 
+// Reconstruct only the same bounded, masked lines the verifier saw. Legacy
+// conversion uses this to reject unrelated claims carrying a valid file hash.
+export function currentCode(cwd, proof) {
+  try {
+    const { path, line, end } = proof
+    if (proof.kind !== 'code' || proof.scope !== 'workspace' || !positive(line) || !positive(end) || end < line ||
+        end - line >= 8 || end > 1000000 || proof.label !== `${path}:${line}`) return
+    const lines = codeFile(cwd, path)?.slice(line - 1, end)
+    if (lines?.length === end - line + 1 && lines.every(project) && codeHash(path, line, lines) === proof.hash) {
+      return lines.map(project).join(' ')
+    }
+  } catch { /* Missing, unreadable or replaced files no longer prove anything. */ }
+}
+
 // No network access. An external proof is an observation *at that time*,
 // not proof that the underlying state or connection settings are unchanged.
 export function proofCurrent(cwd, proof, connectors) {
@@ -125,11 +139,7 @@ export function proofCurrent(cwd, proof, connectors) {
     if (!positive(proof?.at) || proof.at > Date.now()) return false
     if (proof.kind !== 'code') return bindings(connectors).some(e => e.key === proof.slot && e.group === proof.scope &&
       e.key.split('.')[1] === groups[proof.kind] && hash(e.name) === proof.connectorHash)
-    const { path, line, end } = proof
-    if (proof.scope !== 'workspace' || !positive(line) || !positive(end) || end < line || end - line >= 8 ||
-        end > 1000000 || proof.label !== `${path}:${line}`) return false
-    const lines = codeFile(cwd, path)?.slice(line - 1, end)
-    return !!lines && lines.length === end - line + 1 && lines.every(project) && codeHash(path, line, lines) === proof.hash
+    return !!currentCode(cwd, proof)
   } catch { return false }
 }
 

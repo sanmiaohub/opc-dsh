@@ -135,16 +135,16 @@ test('手动同步跳过缺失、脏仓、分叉、其他分支、错误来源�
   assert.equal(existsSync(join(cwd, 'AGENTS.md')), false)
 })
 
-test('停止只完成当前仓库，不重复补跑；V2 日程等同步结束后才扫描', async t => {
+test('停止只完成当前仓库，不重复补跑；复盘日程等同步结束后才扫描', async t => {
   const { cwd, root, link, boot, read } = fixture(t)
   const repos = [await link('one'), await link('two')]
   openConfig(root).save({ repos, autoSync: true, daily: true }, cwd)
   const { host, call, wait } = boot(), s = await call('snapshot')
-  await call('migrateKnowledge', { confirm: true, expectedSettings: s.evolution.settings, expectedDaily: true })
+  assert.equal(s.v2.migration.ready, true)
   const now = slot + 3600000
   await host.tick(now)
   assert.equal((await call('stopSync')).stopping, true)
-  assert.equal(read().lastDay, '')
+  assert.ok(!read().lastDay)
   const first = await wait()
   assert.equal(first.last.stopped, 1); assert.equal(first.last.unchanged, 1)
   assert.equal(read().repos[1].sync, undefined)

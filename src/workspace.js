@@ -5,7 +5,7 @@
  * 也避免整理流程首次写技能时缺父目录。
  * AGENTS.md 等到首次拉取成功后再生成。
  */
-import { existsSync, mkdirSync, statSync, writeFileSync, accessSync, constants, realpathSync, lstatSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, accessSync, constants, realpathSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { workspaceFormat, registerWorkspace } from './schema.js'
 
@@ -32,11 +32,11 @@ export function validateWorkspace(path) {
 
 /** 建 .workbench/ 与 .dsh/skills/ 骨架。幂等。 */
 export function ensureSkeleton(workspace) {
-  const v2 = workspaceFormat(workspace) === 2
+  workspaceFormat(workspace)
   const created = []
   const dirs = [
     join(workspace, '.workbench'),
-    ...['analyses', 'iterations', ...(v2 ? [] : ['cases', 'playbooks'])].map(name => join(workspace, '.workbench', name)),
+    ...['analyses', 'iterations'].map(name => join(workspace, '.workbench', name)),
     join(workspace, '.dsh'),
     join(workspace, '.dsh', 'skills'),
   ]
@@ -47,26 +47,6 @@ export function ensureSkeleton(workspace) {
       mkdirSync(dir, { mode: 0o700 })
       created.push(dir)
     }
-  }
-  if (v2) return created
-  const index = join(workspace, '.workbench', 'INDEX.md')
-  const info = lstatSync(index, {throwIfNoEntry:false})
-  if (info && !info.isFile()) throw new Error('索引不是普通文件')
-  if (!info) {
-    writeFileSync(
-      index,
-      [
-        '# 症状索引',
-        '',
-        '> 由产研工作台维护。每条案例一行，整理知识时重写。',
-        '',
-        '| 症状 | 案例 | 领域 | 置信度 | 命中 | 最近使用 |',
-        '|---|---|---|---|---|---|',
-        '',
-      ].join('\n'),
-      {flag:'wx',mode:0o600},
-    )
-    created.push(index)
   }
   const marker = registerWorkspace(workspace)
   if (marker) created.push(marker)

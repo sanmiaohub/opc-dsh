@@ -49,7 +49,7 @@ export function productionSync(config, signal, reviewing, warn) {
     config.assertWritable()
     const format = workspaceFormat(cwd)
     if (validateWorkspace(cwd).path !== cwd || !format) throw Error('同步工作空间不可用')
-    if (format === 2 && !migrationStatus(cwd).ready) throw Error('请先恢复未完成的迁移')
+    if (format >= 2 && !migrationStatus(cwd).ready) throw Error('工作空间升级尚未完成')
   }
   async function run(record, job, day, scheduled) {
     const cwd = record.workspace, repos = [...record.repos]

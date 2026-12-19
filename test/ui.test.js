@@ -58,7 +58,7 @@ test('workspace selection, index, daily switch, instructions and new sessions sh
   const { path } = await call('chooseDirectory', undefined, '/old')
   await call('setWorkspace', path, '/old')
   assert.equal((await call('getIndex', undefined, path)).text, '# INDEX')
-  const settings = { provider: 'p', model: 'm', limit: 3, incremental: false, auto: false }
+  const settings = { provider: 'p', model: 'm', limit: 3, auto: true }
   await call('setDaily', reviewArgs({ evolution: { settings } }, 'setDaily', false), path)
   assert.equal((await call('getAgentsMd', undefined, path)).text, '# Instructions')
   await call('updateAgentsMd', undefined, path)
@@ -90,7 +90,7 @@ test('正式页面保留卡片布局、数据插画合法属性和设置目录�
   const art = source.slice(source.indexOf('const storefront ='), source.indexOf('const glyphs ='))
   assert.doesNotMatch(art, /stopColor|strokeWidth|strokeLinecap|strokeLinejoin/)
   assert.match(source, /card record task-record/)
-  assert.match(source, /card record review-record/)
+  assert.match(source, /card review-list/)
   assert.match(source, /card record library-record/)
   assert.match(source, /h\('section', \{ className: 'card panel' \}/)
   assert.match(source, /\.setting-link\.current/)
@@ -108,16 +108,14 @@ test('收起任务不依赖是否还有下一页，未配置工作空间时不�
   assert.match(source, /scrollToSection\(snap.configured \? 'model' : 'workspace'\)/)
 })
 
-test('知识编辑草稿在卡片外保存，切换工作空间前保护修改，项目重置时清空', () => {
-  const card = source.slice(source.indexOf('function LibraryCard'), source.indexOf('function Library('))
-  assert.match(card, /ui.edits.get\(id\)/)
-  assert.match(card, /useState\(edit !== null\)/)
-  assert.match(source, /edit.text !== edit.original\) && !window.confirm/)
-  assert.match(source, /if \(reset \|\| next.workspace !== root\) \{\s*setEdits\(new Map\(\)\)/)
+test('项目切换隔离详情和模型设置，知识详情不保留编辑草稿', () => {
+  assert.match(source, /id: 'opc-content'.*key: root/)
+  assert.match(source, /if \(reset \|\| next.workspace !== root\) \{[^}]+setDraft\(null\)/)
+  assert.doesNotMatch(source, /setEdits|draftEntries|知识草稿/)
 })
 
 test('继续使用最后一个会话；关联候选不混入其他项目、子会话、空会话或已关联会话', () => {
-  const { latest, candidates, related } = client()
+  const { latest, candidates } = client()
   const task = { id: 'T', sessionIds: ['A', 'B'] }
   assert.equal(latest(task), 'B')
   assert.equal(latest({ id: 'T', sessionIds: [] }), undefined)
@@ -127,49 +125,22 @@ test('继续使用最后一个会话；关联候选不混入其他项目、子�
   byId.other.cwd = '/y'
   byId.child.origin = 'subagent'
   assert.deepEqual(candidates({ ids, byId }, '/x', [task]), [byId.valid])
-  const history = [{ taskIds: ['T'], changes: [] }, { changes: [{ taskId: 'T' }] }, { taskIds: ['X'] }]
-  assert.deepEqual(related(history, 'T'), history.slice(0, 2))
   assert.match(source, /open\(latest\(task\)\)/)
   assert.match(source, /'continueTask', \{ id, input: input\.trim\(\) \}/)
   assert.match(source, /'linkSession', \{ id, sessionId: link\.trim\(\) \}/)
 })
 
-test('知识筛选叠加类型、状态和文本；检索包含证据、根因和仓库', () => {
-  const { filterLibrary } = client()
-  const a = { id: 'case:A', title: '重复提交', type: 'case', status: 'verified', body: '幂等', evidence: ['trace:XYZ'], repos: ['payments'], rootCause: '重试' }
-  const b = { ...a, id: 'case:B', status: 'archived' }
-  const c = { ...a, id: 'book:A', type: 'playbook' }
-  for (const query of ['提交', '幂等', ' trace:xyz ', 'PAYMENTS', '重试']) {
-    assert.deepEqual(filterLibrary([a, b, c], { query, type: 'case', status: 'verified' }), [a])
-  }
-  assert.equal(filterLibrary([a, b, c], { query: ' ' }).length, 3)
-  assert.equal(filterLibrary([a, b, c], { query: 'unknown' }).length, 0)
-  assert.match(source, /editable &&/)
-  assert.match(source, /expectedBody: edit\.original/)
-  assert.match(source, /'feedback', \{ id, action \}/)
-})
-
-test('草稿列表关联最新原文，失联草稿仍可复制但不能当作可编辑条目保存', () => {
-  const { draftEntries } = client()
-  const entries = [{ id: 'A', body: '新原文', editable: true }, { id: 'B' }]
-  const edits = new Map([['C', { title: '旧标题', text: '未保存正文' }], ['A', { original: '旧原文' }]])
-  const results = draftEntries(entries, edits)
-  assert.equal(results.length, 2)
-  assert.deepEqual({ ...results[0] }, { id: 'C', title: '旧标题', missing: true })
-  assert.equal(results[1], entries[0])
-  assert.equal(edits.get('C').text, '未保存正文')
-})
-
-test('复盘校验每日额度，保留服务商和模型配对；停用时同步关闭自动选项', () => {
+test('复盘校验每日额度、保留模型配对，停用时不变更材料授权', () => {
   const { settingsArgs, reviewArgs } = client()
-  const settings = { provider: 'a', model: 'same-name', limit: 20, incremental: true, auto: true }
+  const settings = { provider: 'a', model: 'same-name', limit: 20, auto: true }
   const snap = { daily: true, evolution: { settings } }
   for (const limit of ['', '0', '301', '1.1', 'abc']) assert.equal(settingsArgs({ ...settings, limit }), null)
   for (const limit of ['1', '100', '300']) assert.equal(settingsArgs({ ...settings, limit }).limit, Number(limit))
-  assert.deepEqual({ ...settingsArgs({ ...settings, provider: '', model: '' }) }, { provider: '', model: '', limit: 20, incremental: false, auto: false })
-  const next = { ...settings, provider: 'b' }
+  assert.deepEqual({ ...settingsArgs({ ...settings, provider: '', model: '' }) }, { provider: '', model: '', limit: 20, auto: false })
+  const next = { ...settingsArgs({ ...settings, provider: 'b' }) }
+  assert.deepEqual(next, { ...settings, provider: 'b', allowEvidence: true })
   assert.deepEqual({ ...reviewArgs(snap, 'saveReviewSettings', next) }, { ...next, expectedSettings: settings, expectedDaily: true })
-  for (const deep of [true, false]) assert.deepEqual({ ...reviewArgs(snap, 'reviewNow', deep) }, { deep, expectedSettings: settings })
+  assert.deepEqual({ ...reviewArgs(snap, 'reviewNow') }, { expectedSettings: settings })
 })
 
 test('仓库同步只轮询只读状态，结果区分失败、跳过与未执行', async () => {

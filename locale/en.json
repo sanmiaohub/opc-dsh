@@ -1,10 +1,10 @@
 {
   "meta": {
-    "title": "OPC Workbench",
-    "description": "Open Workbench in the sidebar to start analysis or development tasks and group DSH sessions. Knowledge consolidation runs locally. Reviews send filtered task material and relevant knowledge to your selected model provider and may incur extra charges. Disabling the plugin stops new reviews but keeps saved project files."
+    "title": "OPC workbench",
+    "description": "Open OPC workbench in the sidebar to start analysis or development tasks and browse verified project knowledge. Save a review model and confirm the data scope to schedule daily reviews or select Review now. Reviews send filtered project chats, relevant knowledge, referenced code snippets and redacted table schemas from past read-only tool results to your selected model provider. Extra charges may apply. Disabling the plugin stops new reviews and keeps project files."
   },
   "page": {
-    "title": "Workbench",
+    "title": "OPC workbench",
     "workspace": "Workspace",
     "choose": "Choose",
     "repoUrl": "Repository URL",
@@ -22,17 +22,10 @@
     "log": "Logs",
     "updateAgents": "Update AGENTS.md",
     "knowledge": "Knowledge",
-    "cases": "cases",
-    "playbooks": "playbooks",
-    "skills": "skills",
-    "stale": "stale",
-    "consolidate": "Consolidate",
-    "daily": "Daily consolidation",
+    "daily": "Daily automatic review",
     "review": "Reviews",
     "settings": "Project settings",
-    "incrementalReview": "Incremental review",
-    "deepReview": "Deep review",
-    "rollback": "Roll back",
+    "reviewNow": "Review now",
     "enabled": "enabled",
     "next": "next",
     "newAnalysis": "New analysis",

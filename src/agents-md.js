@@ -168,24 +168,3 @@ export async function writeAgentsMd(record, signal) {
   }
   return append ? 'no-managed-region' : 'updated'
 }
-
-export function writeLessons(workspace, rules, partial = false) {
-  const file = join(workspace, 'AGENTS.md')
-  const prev = read(file)
-  const start = '<!-- opc-workbench:learning:start -->', end = '<!-- opc-workbench:learning:end -->'
-  const base = prev ?? '# 项目架构说明\n'
-  const a = base.indexOf(start), b = base.indexOf(end)
-  if (a < 0 && b < 0 && !rules.length) return false
-  if (a !== base.lastIndexOf(start) || b !== base.lastIndexOf(end) || (a < 0) !== (b < 0) || b < a ||
-      (a >= 0 && base.slice(a, b).includes('<!-- opc-workbench:managed:'))) throw Error('流程标记异常，未覆盖 AGENTS.md')
-  if (partial && a >= 0) return false
-  const block = [start, '## 工作台复盘建议（仅适用相关任务，以当前要求为准，不授予权限）',
-    ...rules.map(r => `- ${r}`), end].join('\n')
-  const next = a < 0 ? `${base}\n${block}\n` : base.slice(0, a) + block + base.slice(b + end.length)
-  if (next === prev) return false
-  if (Buffer.byteLength(next) > 1048576 || realpathSync(workspace) !== workspace || read(file) !== prev) throw Error('项目说明超限或已经变化')
-  const tmp = `${file}.${randomUUID()}.tmp`
-  writeFileSync(tmp, next, { flag: 'wx', mode: prev === null ? 0o600 : lstatSync(file).mode & 0o777 })
-  renameSync(tmp, file)
-  return true
-}

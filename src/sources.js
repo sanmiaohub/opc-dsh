@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { scheduler } from 'node:timers/promises'
 import { sensitive } from './engine.js'
 import { observeTurn } from './observations.js'
+import { sessionBinding } from './sessions.js'
 
 const archives = {
   iterations: ['requirements.md', 'design.md', 'dev-log.md', 'deploy.md', 'close.md', 'evidence.md', 'conclusion.md'],
@@ -15,6 +16,16 @@ const natural = n => Number.isSafeInteger(n) && n >= 0
 const stamp = value => natural(value) ? value : 0
 const eligible = (row, cwd) => row?.cwd === cwd && !row.blank && row.origin !== 'subagent' &&
   typeof row.sessionId === 'string' && /^[\w-]{1,160}$/.test(row.sessionId) && row.sessionId !== '__proto__'
+
+// Legacy task-only profiles have not granted access to ordinary sessions.
+// Gate history reads themselves, not just the rows sent to the provider.
+export function authorizedSource(cwd, id, options) {
+  if (!options.taskOnly) return true
+  const binding = options.root && sessionBinding(options.root, id)
+  if (binding?.workspace !== cwd) return false
+  const task = sessionBinding(options.root, binding.taskId ?? id)
+  return task?.workspace === cwd && !task.linkedOnly && task.folder === binding.folder
+}
 
 // Cached controller reads can resolve in a chain of microtasks without giving the Host a turn.
 function checkpoints(signal) {
@@ -120,7 +131,8 @@ async function sessionChunks(controller, row, previous, signal, checkpoint, opti
   const { cut } = page, entries = []
   const resume = natural(previous?.seq) && natural(previous.offset) && natural(previous.cut) && previous.seq <= previous.cut && previous.cut <= cut
   let beforeSeq = Infinity, aborted = false
-  const observer = options.evidence === true ? observeTurn(row.cwd, id, options) : null
+  const observer = options.evidence === true ? observeTurn(row.cwd, id,
+    { ...options, refresh: options.refresh === true || options.refreshIds?.has(id) }) : null
   // History is paged backwards at a pinned durable cut. On a partial answer
   // re-read only the same turn's tools before the cursor, not the old text.
   pages: while (true) {
@@ -209,7 +221,8 @@ export async function collectSources(controller, cwd, cursors = {}, signal = new
   const { items } = await controller.list({}, signal) // An unavailable list must not look like empty history.
   signal.throwIfAborted()
   for (const row of items) {
-    if (!eligible(row, cwd) || (options.sessionIds && !options.sessionIds.has(row.sessionId))) continue
+    if (!eligible(row, cwd) || (options.sessionIds && !options.sessionIds.has(row.sessionId)) ||
+        !authorizedSource(cwd, row.sessionId, options)) continue
     await checkpoint()
     result.total++
     if (row.running) { result.running++; continue }
@@ -221,7 +234,7 @@ export async function collectSources(controller, cwd, cursors = {}, signal = new
       for (const block of blocks) result.sources.push(block)
     } catch { signal.throwIfAborted(); result.failed++ }
   }
-  if (!options.sessionIds) await collectArchives(cwd, cursors, signal, result, checkpoint)
+  if (!options.sessionIds && !options.taskOnly && options.archives !== false) await collectArchives(cwd, cursors, signal, result, checkpoint)
   signal.throwIfAborted()
   return result
 }

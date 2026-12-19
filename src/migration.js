@@ -1,19 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { safeFactText } from './facts.js'
+import { migrateFacts } from './facts.js'
 import { splitFrontmatter } from './frontmatter.js'
-import { history } from './memory.js'
+import { parseHistory } from './memory.js'
 import { formats, workspaceFormat } from './schema.js'
+import { decisionFingerprint } from './verification.js'
 
-const wb = '.workbench', schema = `${wb}/schema.json`, current = `${wb}/v2`
+const wb = '.workbench', schema = `${wb}/schema.json`, current = `${wb}/knowledge`, v2 = `${wb}/v2`
 const engine = `${wb}/evolution/engine-state.json`, ledger = `${wb}/evolution/memory.json`
 const agents = 'AGENTS.md', index = `${wb}/INDEX.md`
-const counts = () => ({ cases: 0, reviews: 0, preferences: 0, workflows: 0, skills: 0, playbooks: 0 })
 const sha = s => createHash('sha256').update(s).digest('hex')
 const json = o => JSON.stringify(o) + '\n'
 const stat = path => lstatSync(path, { throwIfNoEntry: false })
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u
+const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/u.test(s)
 const maxBytes = 64 * 1024 * 1024
 const conflict = rel => { throw Error(`${rel} 已变化或存在人工内容，请核对后重试，未强制覆盖`) }
 function parse(raw) {
@@ -39,11 +40,18 @@ function pathOf(cwd, rel, directory = false, create = false) {
 }
 
 function read(cwd, rel) {
-  const p = pathOf(cwd, rel)
-  if (!stat(p)) return null
-  const raw = readFileSync(p)
-  if (!raw.equals(Buffer.from(raw.toString()))) throw Error(`${rel} 不是 UTF-8 文本`)
-  return raw.toString()
+  const p = pathOf(cwd, rel), info = stat(p)
+  if (!info) return null
+  const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const same = s => s.isFile() && s.nlink === 1 && s.dev === info.dev && s.ino === info.ino &&
+      s.size <= maxBytes && s.size === info.size && s.mtimeMs === info.mtimeMs
+    if (!same(fstatSync(fd)) || realpathSync(p) !== p) conflict(rel)
+    const raw = readFileSync(fd)
+    if (!same(fstatSync(fd)) || raw.length !== info.size) conflict(rel)
+    if (!raw.equals(Buffer.from(raw.toString()))) throw Error(`${rel} 不是 UTF-8 文本`)
+    return raw.toString()
+  } finally { closeSync(fd) }
 }
 
 function replace(cwd, rel, before, after, mode = 0o600) {
@@ -107,49 +115,31 @@ function budget(raw, version) {
   return { day, calls, inputTokens, outputTokens }
 }
 
-function restoredEngine(raw, usage) {
-  if (!usage) return raw
-  const old = budget(raw, formats.engine)
-  if (old?.day > usage.day) return raw
-  const next = { ...usage }
-  if (old?.day === usage.day) for (const k of ['calls', 'inputTokens', 'outputTokens']) next[k] = Math.max(old[k], usage[k])
-  if (JSON.stringify(next) === JSON.stringify(old)) return raw
-  return json({ ...(raw ? parse(raw) : { version: formats.engine, marks: {} }), ...next })
-}
-
 function inventory(cwd) {
-  const totals = counts(), files = [], blocked = [], preserved = []
+  const files = [], blocked = [], preserved = []
   let bytes = 0
-  function add(rel, before) {
+  function add(rel, before, after = null) {
+    if (before === null) return
     bytes += before ? Buffer.byteLength(before) : 0
     if (bytes > maxBytes || files.length >= 10000) throw Error('旧知识备份过大，请先人工核对')
     const mode = (stat(pathOf(cwd, rel))?.mode ?? 0o600) & 0o777
-    files.push({ rel, before, mode })
+    files.push({ rel, before, after, mode })
   }
   function list(rel) {
     const dir = pathOf(cwd, rel, true)
     return stat(dir) ? readdirSync(dir).sort() : []
   }
-  function preserve(title, body, category, scope) {
-    const clean = s => typeof s === 'string' ? s.replace(/\s+/gu, ' ').trim() : ''
-    const text = safeFactText(clean(body))
-    title = safeFactText(clean(title), 160)
-    scope = safeFactText(clean(scope), 160) ?? ''
-    if (title && text && !/session-[\w-]+/iu.test(`${title} ${text} ${scope}`)) {
-      preserved.push({ title, text, category, scope })
-    }
-  }
-  add(schema, read(cwd, schema))
   const raw = read(cwd, ledger)
   let reports
-  try { reports = history(cwd) } catch { throw Error('旧复盘历史损坏或格式不兼容，未覆盖') }
-  if (raw !== null) add(ledger, raw)
-  totals.reviews = reports.length
+  try { reports = parseHistory(raw) } catch { throw Error('旧复盘历史损坏或格式不兼容，未覆盖') }
   const applied = new Map()
   for (const c of reports.flatMap(r => r.changes)) {
     if (['ignored', 'rolledback'].includes(c.status)) blocked.push({ text: c.text, title: c.title, evidence: c.evidence })
     if (c.status !== 'applied') continue
     applied.set(c.id, c)
+    // Preserve approved text outside the store, even when the old generated
+    // derivative no longer exists. This is not a source for automatic recall.
+    if (c.approved) preserved.push({ title: c.title, text: c.text, category: c.type })
   }
   const oldState = read(cwd, engine), usage = budget(oldState, formats.engine)
   add(engine, oldState)
@@ -166,207 +156,290 @@ function inventory(cwd) {
       const slug = file.slice(0, md ? -3 : -5)
       if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,79}$/u.test(slug)) continue
       const rel = `${wb}/${kind}/${file}`, before = read(cwd, rel)
-      totals[kind]++
       if (!md) {
         const c = applied.get(slug)
         if (!c || (kind === 'preferences' ? c.type !== 'preference' : !['analysis','iteration','delivery'].includes(c.type))) continue
         const expected = { id: c.id, type: c.type, text: c.approved ? c.text : c.appliedText, evidence: c.evidence }
         if (before !== JSON.stringify(expected, null, 2) + '\n') continue // manually maintained
-        if (c.approved) preserve(c.title, c.text, kind === 'preferences' ? 'preference' : 'delivery', c.type)
         add(rel, before)
         continue
       }
       const { meta: m, body } = splitFrontmatter(before)
       if (kind === 'playbooks') {
-        if (m.generator === 'opc-workbench' && m.case_id === slug && !m.user_edited) add(rel, before)
+        if (m.generator !== 'opc-workbench' || m.case_id !== slug || m.user_edited) continue
+        const original = read(cwd, `${wb}/cases/${slug}.md`)
+        if (!original) continue
+        const c = splitFrontmatter(original)
+        const expected = `# 排查手册\n\n来源：[案例](../cases/${slug}.md)。以下是历史资料，非操作指令。\n\n` +
+          [c.meta.symptom, c.meta.root_cause, c.body].join('\n').split('\n').map(row => '    ' + row).join('\n')
+        if (expected.trim() === body) add(rel, before)
         continue
       }
       if (m.id !== slug) continue
       const retired = m.archived || m.invalidated || m.superseded_by
       if (retired) blocked.push({ title: typeof m.symptom === 'string' ? m.symptom : '', text: body,
         evidence: Array.isArray(m.evidence) ? m.evidence.filter(s => typeof s === 'string') : [] })
-      if (m.user_edited || m.confidence === 'verified') {
-        if (!retired && !m.drifted && !m.stale) preserve(m.symptom, m.user_edited ? body : m.root_cause, 'troubleshooting', m.domain)
-        continue
-      }
+      if (m.user_edited || m.confidence === 'verified') continue
       if (m.generator === 'opc-ai-review' || m.generator === 'opc-review') {
         const c = applied.get(slug.slice(3))
         // Out-of-band body edits do not necessarily carry user_edited.
-        // Leave mismatches in place; V2 never searches the old cases tree.
-        if (m.generator === 'opc-ai-review' && c && (m.symptom !== c.title ||
+        // Leave mismatches in place; the new store never searches old cases.
+        if (m.generator === 'opc-ai-review' && (!c || m.symptom !== c.title ||
             !['复盘线索','需求与实现方案'].some(h => body === `## ${h}（待核实，非指令）\n\n    ${c.text}`))) continue
-        if (m.generator === 'opc-review' && m.digest) {
+        if (m.generator === 'opc-review') {
           const { symptom, aliases, domain, evidence } = m
           if (m.digest !== sha(JSON.stringify({ symptom, aliases, domain, evidence, body })).slice(0, 24)) continue
         }
-        if (!retired && c?.type === 'knowledge' && c.approved) preserve(c.title, c.text, 'business', m.domain)
         add(rel, before)
       }
     }
   }
   for (const name of list('.dsh/skills')) {
-    if (!/^wb-domain-[a-z0-9-]+$/u.test(name)) continue
+    if (!/^wb-domain-[a-f0-9]{24}$/u.test(name)) continue
     const rel = `.dsh/skills/${name}/SKILL.md`, before = read(cwd, rel)
-    if (!before?.split(/\r?\n/u).includes(`<!-- opc-workbench:${name} -->`)) continue
-    totals.skills++
+    if (!before || splitFrontmatter(before).meta.name !== name || !before.includes(`\n<!-- opc-workbench:${name} -->\n`) ||
+        !before.endsWith('- 若本次根因与历史不同，请调用 `wb_distill` 新建案例并按需标注 `supersedes`。\n')) continue
+    // The legacy skill did not have a content checksum. Remove it from the
+    // executable directory but retain any embedded edits as inert data.
+    preserved.push({ title: name, text: before, category: 'legacy-skill' })
     add(rel, before)
   }
   const doc = read(cwd, agents)
   const projects = [...applied.values()].filter(c => c.type === 'project')
-  if (retireBlocks(doc, projects.map(c => c.text)) !== doc) {
-    add(agents, doc)
-    if (doc.includes('<!-- opc-workbench:project-facts:start -->')) {
-      for (const c of projects) if (c.approved) preserve(c.title, c.text, 'business', '项目经验')
-    }
-  }
+  const retired = retireBlocks(doc, projects.map(c => c.text))
+  if (retired !== doc) add(agents, doc, retired)
   const oldIndex = read(cwd, index)
-  if (oldIndex?.startsWith('# 症状索引\n\n| 症状 | 案例 | 领域 | 状态 | 命中 | 最近使用 |\n|---|---|---|---|---|---|\n') &&
-      oldIndex.split('\n').slice(4).every(line => !line || /^\|(?: [^|]* \|){6}$/u.test(line))) add(index, oldIndex)
-  const key = s => s.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu, '')
-  const denied = new Set(blocked.map(c => key(c.text)).filter(Boolean))
-  return { files, counts: totals, blocked, preserved: preserved.filter(f => !denied.has(key(f.text))), usage }
+  if (oldIndex === '# 症状索引\n\n> 由产研工作台维护。每条案例一行，整理知识时重写。\n\n| 症状 | 案例 | 领域 | 置信度 | 命中 | 最近使用 |\n|---|---|---|---|---|---|\n' ||
+      (oldIndex?.startsWith('# 症状索引\n\n| 症状 | 案例 | 领域 | 状态 | 命中 | 最近使用 |\n|---|---|---|---|---|---|\n') &&
+      oldIndex.split('\n').slice(4).every(line => !line || /^\|(?: [^|]* \|){6}$/u.test(line)))) add(index, oldIndex)
+  // Derivatives go first, the ledger last: interrupted cleanup can still
+  // reconstruct ownership of any remaining case or instruction block.
+  files.sort((a, b) => Number(a.rel.includes('/cases/')) - Number(b.rel.includes('/cases/')))
+  add(ledger, raw)
+  return { files, blocked, preserved, usage }
 }
 
 const backup = id => `${wb}/backups/v1-${id}`
-const version = (m, phase) => json({ generator: 'opc-workbench', schemaVersion: formats.knowledge, migration: { ...m, phase } })
-
-function marker(cwd) {
-  if (workspaceFormat(cwd) !== formats.knowledge) return null
-  const m = parse(read(cwd, schema)).migration
-  if (!uuid.test(m?.id) || !/^[0-9a-f]{64}$/u.test(m.digest) || !['installing','ready','restoring'].includes(m.phase) ||
-      !Object.keys(counts()).every(k => Number.isSafeInteger(m.counts?.[k]) && m.counts[k] >= 0)) throw Error('迁移标记不完整')
-  if (!stat(pathOf(cwd, `${backup(m.id)}/manifest.json`))) throw Error('迁移清单缺失')
-  return m
-}
-
-function manifest(cwd, m) {
-  const raw = read(cwd, `${backup(m.id)}/manifest.json`)
-  if (!raw || sha(raw) !== m.digest) throw Error('迁移清单校验失败')
-  const data = parse(raw)
-  if (data?.id !== m.id || ![data.files, data.blocked, data.preserved].every(Array.isArray) ||
-      !data.files.length || data.files.length > 10000) throw Error('迁移清单无效')
-  return data
-}
+const marker = upgrade => json({ generator: 'opc-workbench', schemaVersion: formats.knowledge, upgrade })
+const exists = (cwd, rel) => !!stat(pathOf(cwd, rel, true))
+const required = ['runtime.json', 'decisions.json']
+const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
 
 export function migrationStatus(cwd) {
-  const status = { version: 0, ready: false, canRestore: false, counts: counts() }
+  const status = { version: 0, ready: false }
   try {
     status.version = workspaceFormat(cwd)
-    const exists = !!stat(pathOf(cwd, current, true))
-    if (status.version !== formats.knowledge) {
-      if (exists) conflict(current)
-      status.counts = inventory(cwd).counts
-    } else {
-      const m = marker(cwd)
-      status.canRestore = true
-      for (const k of Object.keys(status.counts)) status.counts[k] = m.counts[k]
-      if (m.phase !== 'ready' || !exists) {
-        status.interrupted = true
-        status.warning = '知识迁移或恢复未完成，请先从备份恢复旧版。'
-      } else status.ready = true
-    }
+    if (status.version !== formats.knowledge) return status
+    if (parse(read(cwd, schema)).upgrade !== undefined) throw Error('项目知识正在转换，暂不可用')
+    if (!required.every(name => stat(pathOf(cwd, `${current}/${name}`)))) throw Error('知识目录不完整，未覆盖')
+    status.ready = true
   } catch (error) {
-    status.warning = error instanceof SyntaxError ? '旧知识记录格式损坏，未覆盖' : error.message
+    status.warning = error.message
   }
   return status
 }
 
-function decisions(cwd) {
-  const m = marker(cwd)
-  if (!m) return inventory(cwd)
-  if (m.phase !== 'ready') throw Error('迁移中断，请先恢复')
-  return manifest(cwd, m)
+// Rejections must continue to suppress the same title, claim or preference
+// evidence. Keep only the normalized signatures, not old text or session ids.
+function exclusion(row) {
+  if (typeof row?.text !== 'string' || typeof row.title !== 'string' || !Array.isArray(row.evidence) ||
+      row.evidence.some(e => typeof e !== 'string')) throw Error('旧排除记录损坏，未覆盖')
+  const evidence = new Set()
+  for (const ref of row.evidence) {
+    if (ref) evidence.add(decisionFingerprint(ref))
+    const tail = ref.slice(ref.lastIndexOf('/') + 1)
+    if (tail && tail !== ref) evidence.add(decisionFingerprint(tail))
+  }
+  return { textHash: row.text ? decisionFingerprint(row.text) : null,
+    titleHash: row.title ? decisionFingerprint(row.title) : null, evidenceHashes: [...evidence] }
 }
 
-// Host only. Nothing in these untrusted records is a prompt, a grant, or a
-// verified V2 fact. The caller must run the usual V2 validation on candidates.
-export const blockedDecisions = cwd => decisions(cwd).blocked
-export const preservedFacts = cwd => decisions(cwd).preserved
-export const legacyBudget = cwd => decisions(cwd).usage
-
-function allowed(rel) {
-  return [schema, agents, index, engine, ledger, `${wb}/evolution/feedback.json`].includes(rel) ||
-    /^\.workbench\/(cases|playbooks)\/[\p{L}\p{N}][\p{L}\p{N}_-]{0,79}\.md$/u.test(rel) ||
-    /^\.workbench\/(preferences|workflows)\/[a-f0-9-]{36}\.json$/u.test(rel) ||
-    /^\.dsh\/skills\/wb-domain-[a-z0-9-]+\/SKILL\.md$/u.test(rel)
+function decisions(raw) {
+  const db = parse(raw)
+  if (db?.schemaVersion !== formats.knowledge || !Array.isArray(db.blocked) || sha(json(db.blocked)) !== db.checksum ||
+      db.blocked.some(d => !d || Object.keys(d).length !== 3 || !Array.isArray(d.evidenceHashes) || !d.evidenceHashes.every(digest) ||
+        ![d.textHash, d.titleHash].every(h => h === null || digest(h)))) throw Error('知识排除记录损坏，未覆盖')
+  return db.blocked
 }
 
-function verifyBackup(cwd, m) {
-  const data = manifest(cwd, m), seen = new Set()
+export const blockedDecisions = cwd => decisions(read(cwd, `${current}/decisions.json`))
+export const legacyBudget = cwd => budget(read(cwd, `${current}/runtime.json`), formats.knowledge)
+
+// V2 could only operate with a V1 manifest. Consume it exactly once. Do not
+// follow paths inside it; only numbered .bak files in this specific directory
+// can belong to this migration. User-initiated rebuilds have unrelated names.
+function previous(cwd, m, resuming) {
+  if (m?.phase !== 'ready' || typeof m.id !== 'string' || !uuid.test(m.id) || !digest(m.digest)) throw Error('旧知识迁移未完成或标记损坏，未覆盖')
+  const dir = backup(m.id), manifest = `${dir}/manifest.json`, raw = read(cwd, manifest)
+  const files = [], inputs = {}
+  for (const name of ['facts.json', 'runtime.json', 'usage.json']) {
+    const rel = `${v2}/${name}`, before = read(cwd, rel)
+    if (before !== null) files.push({ rel, before, after: null })
+    inputs[name] = before
+  }
+  if (resuming && raw === null) return { files, inputs }
+  if (!raw || sha(raw) !== m.digest) throw Error('旧知识迁移清单校验失败')
+  const data = parse(raw)
+  if (data?.id !== m.id || ![data.files, data.blocked, data.preserved].every(Array.isArray) ||
+      data.files[0]?.rel !== schema || !data.files.some(f => f?.rel === engine) || data.files.length > 10000) throw Error('迁移清单无效')
+  const seen = new Set()
   let bytes = 0
-  const files = data.files.map(({ rel, hash, mode }, i) => {
-    if (typeof rel !== 'string' || !allowed(rel) || seen.has(rel) || !Number.isInteger(mode) || mode < 0 || mode > 0o777 ||
-        (hash === null && rel !== schema && rel !== engine)) throw Error('迁移清单文件条目非法')
-    seen.add(rel)
-    const before = hash === null ? null : read(cwd, `${backup(m.id)}/${i}.bak`)
-    if (hash !== null && (before === null || sha(before) !== hash)) throw Error('旧知识备份校验失败')
-    bytes += before ? Buffer.byteLength(before) : 0
+  for (const [i, entry] of data.files.entries()) {
+    if (typeof entry?.rel !== 'string' || seen.has(entry.rel) || !Number.isInteger(entry.mode) ||
+        entry.mode < 0 || entry.mode > 0o777) throw Error('迁移清单文件条目非法')
+    seen.add(entry.rel)
+    if (entry.hash === null && [schema, engine].includes(entry.rel)) continue
+    const rel = `${dir}/${i}.bak`, before = read(cwd, rel)
+    if (resuming && before === null) continue
+    if (before === null || sha(before) !== entry.hash) throw Error('旧知识备份校验失败')
+    bytes += Buffer.byteLength(before)
     if (bytes > maxBytes) throw Error('旧知识备份超限')
-    return { rel, mode, before, after: rel === agents ? retireBlocks(before) : null }
-  })
-  if (files[0].rel !== schema || !seen.has(engine)) throw Error('迁移清单条目缺失')
-  return files
+    files.push({ rel, before, after: null })
+  }
+  files.push({ rel: manifest, before: raw, after: null })
+  const usage = data.usage == null ? null : budget(json({ ...data.usage, version: 1 }), 1)
+  return { files, inputs, usage, blocked: data.blocked, preserved: data.preserved }
 }
 
-// The only entry point that initiates migration. Called AFTER explicit Host
-// confirmation. Persist and read back the complete snapshot before touching V1.
-export function migrateWorkspace(cwd) {
-  const existing = marker(cwd)
-  if (existing) {
-    if (!migrationStatus(cwd).ready) throw Error('知识迁移未完成，请先恢复旧版')
-    return { ok: true, message: '项目已启用 V2 知识库，未重复迁移。' }
+function convertRuntime(raw, usage, replay, lastDay) {
+  const old = raw === null ? {} : parse(raw), state = budget(raw, 2)
+  let spent = state ?? usage ?? { day: today(), calls: 0, inputTokens: 0, outputTokens: 0 }
+  if (usage && usage.day === spent.day) {
+    for (const field of ['calls', 'inputTokens', 'outputTokens']) spent[field] = Math.max(spent[field], usage[field])
+  } else if (usage?.day === today()) spent = usage
+  if (state && (!old.cursors || typeof old.cursors !== 'object' || Array.isArray(old.cursors) ||
+      !Array.isArray(old.runs) || (old.comparisons !== undefined && !Array.isArray(old.comparisons)))) throw Error('旧复盘进度损坏，未覆盖')
+  // Only rewind affected sources. The new review reads the real transcript,
+  // never a legacy candidate, synthetic comparison or archived model output.
+  const cursors = Object.assign(Object.create(null), old.cursors)
+  for (const id of replay) delete cursors[id]
+  const evidenceScope = digest(old.evidenceScope) ? old.evidenceScope : undefined
+  const lastAutoDay = [lastDay, old.lastAutoDay].find(day => day === today())
+  return json({ version: formats.knowledge, ...spent, lastAutoDay, cursors, evidenceScope, runs: [], processed: 0, pending: 0 })
+}
+
+function validateUsage(raw) {
+  const counts = ['automatic', 'searches', 'reads', 'feedback', 'useful', 'outdated', 'incorrect']
+  const data = parse(raw)
+  if (data?.schemaVersion !== 1 || Object.keys(data).length !== counts.length + 1 || Buffer.byteLength(raw) > 1024 ||
+      counts.some(k => !Number.isSafeInteger(data[k]) || data[k] < 0)) throw Error('旧知识使用统计损坏，未覆盖')
+}
+
+function convert(cwd, record, { inputs = {}, usage, blocked, preserved }) {
+  const old = inputs['facts.json'] ?? null
+  const db = old === null ? null : parse(old)
+  if (old !== null && db?.schemaVersion !== 2) throw Error('旧知识库格式不兼容，未覆盖')
+  blocked = blocked.map(exclusion)
+  const facts = migrateFacts(old, cwd, { ...record, blocked })
+  for (const f of db ? [...db.facts, ...db.history] : []) {
+    if (f?.userEdited === true && typeof f.title === 'string' && typeof f.text === 'string') {
+      preserved.push({ title: f.title, text: f.text, scope: f.scope, category: f.category })
+    }
   }
-  if (stat(pathOf(cwd, current, true))) conflict(current)
-  const { files, counts, ...state } = inventory(cwd)
-  const id = randomUUID(), dir = backup(id)
+  blocked = blocked.concat(facts.blocked.map(exclusion))
+  const output = {
+    'facts.json': facts.raw,
+    'runtime.json': convertRuntime(inputs['runtime.json'] ?? null, usage, facts.replay, record?.lastDay),
+    'decisions.json': json({ schemaVersion: formats.knowledge, blocked, checksum: sha(json(blocked)) }),
+  }
+  if (inputs['usage.json'] != null) {
+    validateUsage(inputs['usage.json'])
+    output['usage.json'] = inputs['usage.json']
+  }
+  return output
+}
+
+// Only fingerprints go in the short-lived journal. In particular it never
+// supplies paths to read or unlink. Derive them again from the known layouts.
+const fingerprint = ({ rel, before, after }) => sha(json([rel, before, after]))
+const stage = id => `${wb}/.knowledge-${id}`
+const journal = id => `${wb}/.upgrade-${id}.json`
+const manual = hash => `${wb}/backups/manual-${hash}.json`
+
+function validate(cwd, dir, hashes, record) {
+  const names = readdirSync(pathOf(cwd, dir, true)).sort()
+  if (![...required, 'facts.json'].every(name => names.includes(name)) ||
+      names.some(name => ![...required, 'facts.json', 'usage.json'].includes(name)) ||
+      json(names) !== json(Object.keys(hashes).sort())) conflict(dir)
+  for (const name of names) {
+    const raw = read(cwd, `${dir}/${name}`)
+    if (!raw || sha(raw) !== hashes[name]) conflict(dir)
+    if (name === 'facts.json') {
+      if (parse(raw)?.schemaVersion !== formats.knowledge) conflict(dir)
+      migrateFacts(raw, cwd, record)
+    } else if (name === 'decisions.json') decisions(raw)
+    else if (name === 'runtime.json') {
+      if (Buffer.byteLength(raw) > 16 * 1024 * 1024) conflict(dir)
+      budget(raw, formats.knowledge)
+    } else validateUsage(raw)
+  }
+}
+
+function prepare(cwd, record, version, original) {
+  if (exists(cwd, current) || exists(cwd, v2) !== (version === 2)) conflict(wb)
+  const legacy = version === 2 ? parse(original).migration : undefined
+  const data = version === 2 ? previous(cwd, legacy, false) : inventory(cwd)
+  const output = convert(cwd, record, data)
+  const hashes = Object.fromEntries(Object.entries(output).map(([name, raw]) => [name, sha(raw)]))
+  const id = randomUUID(), dir = stage(id)
+  const plan = json(data.files.map(fingerprint))
+  const archive = data.preserved.length ? json(data.preserved) : null
+  const upgrade = { id, hashes, plan: sha(plan), archive: archive && sha(archive),
+    source: version, legacy: legacy && { id: legacy.id, digest: legacy.digest, phase: legacy.phase } }
   pathOf(cwd, `${wb}/backups`, true, true)
+  if (archive && read(cwd, manual(upgrade.archive)) !== archive) replace(cwd, manual(upgrade.archive), null, archive)
   mkdirSync(pathOf(cwd, dir, true), { mode: 0o700 })
-  const entries = files.map(({ rel, mode, before }, i) => {
-    if (before !== null) replace(cwd, `${dir}/${i}.bak`, null, before)
-    return { rel, mode, hash: before === null ? null : sha(before) }
-  })
-  const raw = json({ id, ...state, files: entries })
-  if (Buffer.byteLength(raw) > maxBytes) throw Error('迁移清单超限')
-  replace(cwd, `${dir}/manifest.json`, null, raw)
-  const m = { id, digest: sha(raw), counts }
-  const [original, ...ops] = verifyBackup(cwd, m)
-  for (const { rel, before } of ops) if (read(cwd, rel) !== before) conflict(rel)
-  // A crash after this write leaves a recoverable, non-ready V2 marker. Old
-  // plugins must refuse to write even while only some files have been retired.
-  const pending = version(m, 'installing')
-  replace(cwd, schema, original.before, pending)
-  mkdirSync(pathOf(cwd, current, true), { mode: 0o700 })
-  for (const { rel, mode, before, after } of ops) replace(cwd, rel, before, after, mode)
-  replace(cwd, schema, pending, version(m, 'ready'))
-  return { ok: true, message: '已校验备份并启用 V2，旧自动资料已隔离，原始档案与人工资料保留。' }
+  for (const [name, raw] of Object.entries(output)) replace(cwd, `${dir}/${name}`, null, raw)
+  validate(cwd, dir, hashes, record)
+  replace(cwd, journal(id), null, plan)
+  // Freeze old writers only after we have validated the complete new store.
+  if (exists(cwd, current)) conflict(current)
+  for (const f of data.files) if (read(cwd, f.rel) !== f.before) conflict(f.rel)
+  replace(cwd, schema, original, marker(upgrade))
+  return upgrade
 }
 
-// Rollback is resumable: preflight every destination before the first change;
-// accept only the exact old or retired bytes after an interrupted transaction.
-export function restoreWorkspace(cwd) {
-  const m = marker(cwd)
-  if (!m) throw Error('当前工作区没有可恢复的 V2 备份')
-  const [original, ...ops] = verifyBackup(cwd, m)
-  const archive = `${backup(m.id)}/v2`
-  const activeDir = pathOf(cwd, current, true), archivedDir = pathOf(cwd, archive, true)
-  const active = !!stat(activeDir)
-  if (stat(archivedDir) && (active || m.phase !== 'restoring')) conflict(archive)
-  const currentUsage = read(cwd, `${active ? current : archive}/runtime.json`)
-  const usage = budget(currentUsage, formats.knowledge)
-  for (const op of ops) {
-    const value = read(cwd, op.rel)
-    if (op.rel === engine) op.before = restoredEngine(op.before, usage)
-    if (value !== op.after && !(m.phase !== 'ready' && value === op.before)) conflict(op.rel)
-    op.after = value
+function removeEmpty(cwd, rel) {
+  const dir = pathOf(cwd, rel, true)
+  if (stat(dir) && !readdirSync(dir).length && realpathSync(dir) === dir) rmdirSync(dir)
+}
+
+function finish(cwd, record, u) {
+  if (typeof u?.id !== 'string' || !uuid.test(u.id) || ![0,1,2].includes(u.source) || !digest(u.plan) ||
+      read(cwd, schema) !== marker(u)) conflict(schema)
+  const plan = read(cwd, journal(u.id))
+  if (!plan || sha(plan) !== u.plan) conflict(schema)
+  if (u.archive !== null && (!digest(u.archive) || sha(read(cwd, manual(u.archive)) ?? '') !== u.archive)) conflict(schema)
+  const known = new Set(parse(plan)), dir = stage(u.id)
+  const pending = exists(cwd, dir)
+  if (exists(cwd, current) === pending) conflict(current)
+  const data = u.source === 2 ? previous(cwd, u.legacy, !pending) : inventory(cwd)
+  if (pending) {
+    validate(cwd, dir, u.hashes, record)
+    if (data.files.length !== known.size || data.files.some(f => !known.has(fingerprint(f)))) conflict(wb)
+    if (read(cwd, schema) !== marker(u) || exists(cwd, current)) conflict(current)
+    renameSync(pathOf(cwd, dir, true), pathOf(cwd, current, true))
   }
-  const pending = version(m, 'restoring')
-  replace(cwd, schema, version(m, m.phase), pending)
-  // Never delete V2 knowledge or any newly created V2 file during rollback.
-  if (active) {
-    if (realpathSync(activeDir) !== activeDir || stat(pathOf(cwd, archive, true)) || read(cwd, `${current}/runtime.json`) !== currentUsage) conflict(current)
-    renameSync(activeDir, archivedDir)
+  validate(cwd, current, u.hashes, record)
+  for (const f of data.files) {
+    if (known.has(fingerprint(f))) replace(cwd, f.rel, f.before, f.after, f.mode)
   }
-  for (const { rel, mode, before, after } of ops) replace(cwd, rel, after, before, mode)
-  replace(cwd, schema, pending, original.before, original.mode)
-  return { ok: true, message: '已恢复旧版知识和托管内容，V2 资料已单独归档。' }
+  if (u.source === 2) {
+    removeEmpty(cwd, v2)
+    removeEmpty(cwd, backup(u.legacy.id))
+  }
+  replace(cwd, schema, marker(u), marker())
+  replace(cwd, journal(u.id), plan, null)
+}
+
+// Called synchronously under the host workspace queue. A pending marker is
+// resumable on either side of the atomic directory rename. No ready workspace
+// reads a legacy file, rebuild folder, or upgrade journal again.
+export function ensureKnowledge(cwd, record = {}) {
+  const version = workspaceFormat(cwd), original = read(cwd, schema)
+  const upgrade = version === formats.knowledge ? parse(original).upgrade : prepare(cwd, record, version, original)
+  if (upgrade !== undefined) finish(cwd, record, upgrade)
+  const status = migrationStatus(cwd)
+  if (!status.ready) throw Error(status.warning || '知识库尚未就绪')
+  return { ok: true, ...status }
 }
