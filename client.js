@@ -102,7 +102,7 @@ function opcClient(send) {
   }
   function settingsArgs({ provider, model, limit, incremental }) {
     limit = Number(limit)
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return null
+    if (!Number.isInteger(limit) || limit < 1 || limit > 300) return null
     return { provider, model, limit, auto: !!model, incremental: !!model && !!incremental }
   }
   function reviewArgs(snap, method, value) {
@@ -985,12 +985,12 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
               if (value === '') change({ provider: '', model: '', auto: false, incremental: false })
               else if (routes[value]) change({ provider: routes[value].provider, model: routes[value].model })
             } }, ...options.map(([key, label]) => h('option', { key, value: key }, label)))),
-          h('label', { className: 'field' }, t('每日调用上限（1–100）', 'Daily call limit (1–100)'),
-            h('input', { type: 'number', min: 1, max: 100, step: 1, disabled, value: settings.limit, onChange: e => change({ limit: e.target.value }) }))),
+          h('label', { className: 'field' }, t('每日调用上限（1–300）', 'Daily call limit (1–300)'),
+            h('input', { type: 'number', min: 1, max: 300, step: 1, disabled, value: settings.limit, onChange: e => change({ limit: e.target.value }) }))),
         error ? h('p', { className: 'bad', role: 'alert' }, error) : !models ? h('p', { className: 'muted' }, t('正在读取 DSH 模型…','Loading DSH models…')) :
           !models.length ? h('p', { className: 'muted' }, t('没有可用模型，请先在 DSH 配置模型。','No models found. Configure a model in DSH first.')) :
             settings.model && selected < 0 && h('p', { className: 'muted' }, t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),
-        !args && h('p', { className: 'bad' }, t('请输入 1 到 100 的整数。','Enter an integer between 1 and 100.')),
+        !args && h('p', { className: 'bad' }, t('请输入 1 到 300 的整数。','Enter an integer between 1 and 300.')),
         switchRow(t('自动增量复盘', 'Automatic incremental reviews'), settings.incremental, incremental => change({ incremental }), disabled || !settings.model),
         muted(ui.v2 ? t('工作区会话无需绑定任务。可在知识库查看验证依据、纠正、合并或标记失效。','No task links are needed. Inspect evidence, correct, merge or invalidate entries in Knowledge.') :
           ui.mode !== 'legacy' ? t('工作区复盘尚未启用，请前往知识库检查。','Workspace reviews are not enabled. Check Knowledge.') :

@@ -201,7 +201,7 @@ async function run(ctx, record, options, signal, progress) {
       if (run.expired) state.lastChangeAt = Date.now()
     }
     if (local) return finish(`本地扫描 ${total} 个会话，待分析 ${sources.length} 个分片，未调用模型`)
-    if (!settings.provider || !settings.model || !int(settings.limit) || !settings.limit || settings.limit > 100) throw Error('请先配置可用的项目复盘模型和额度')
+    if (!settings.provider || !settings.model || !int(settings.limit) || !settings.limit || settings.limit > 300) throw Error('请先配置可用的项目复盘模型和额度')
     const llm = ctx.get?.('llm')
     if (!llm?.stream) throw Error('DSH 复盘模型不可用')
     const decisions = blockedDecisions(cwd)

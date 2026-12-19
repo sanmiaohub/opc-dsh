@@ -28,8 +28,8 @@ export async function models(llm) {
 export async function validateSettings(llm, args) {
   const { provider, model, limit, auto, incremental } = settingsFor({ review: args })
   if (!args || typeof provider !== 'string' || typeof model !== 'string' || !!model !== !!provider ||
-      !Number.isInteger(limit) || limit < 1 || limit > 100 || (args.auto !== undefined && typeof args.auto !== 'boolean') || typeof incremental !== 'boolean') {
-    throw Error('请检查复盘模型、开关与每日调用上限（1–100）')
+      !Number.isInteger(limit) || limit < 1 || limit > 300 || (args.auto !== undefined && typeof args.auto !== 'boolean') || typeof incremental !== 'boolean') {
+    throw Error('请检查复盘模型、开关与每日调用上限（1–300）')
   }
   if (model && !(await models(llm)).models.some(m => m.provider === provider && m.model === model)) {
     throw Error('所选模型不在 DSH 当前模型列表，请刷新后重试')

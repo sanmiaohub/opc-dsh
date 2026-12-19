@@ -164,8 +164,8 @@ test('复盘校验每日额度，保留服务商和模型配对；停用时同�
   const { settingsArgs, reviewArgs } = client()
   const settings = { provider: 'a', model: 'same-name', limit: 20, incremental: true, auto: true }
   const snap = { daily: true, evolution: { settings } }
-  for (const limit of ['', '0', '101', '1.1', 'abc']) assert.equal(settingsArgs({ ...settings, limit }), null)
-  for (const limit of ['1', '100']) assert.equal(settingsArgs({ ...settings, limit }).limit, Number(limit))
+  for (const limit of ['', '0', '301', '1.1', 'abc']) assert.equal(settingsArgs({ ...settings, limit }), null)
+  for (const limit of ['1', '100', '300']) assert.equal(settingsArgs({ ...settings, limit }).limit, Number(limit))
   assert.deepEqual({ ...settingsArgs({ ...settings, provider: '', model: '' }) }, { provider: '', model: '', limit: 20, incremental: false, auto: false })
   const next = { ...settings, provider: 'b' }
   assert.deepEqual({ ...reviewArgs(snap, 'saveReviewSettings', next) }, { ...next, expectedSettings: settings, expectedDaily: true })

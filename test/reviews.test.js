@@ -61,6 +61,7 @@ test('新复盘只自动应用有依据的建议，旧版关闭自动应用也�
   assert.deepEqual((await call('models')).models, [{ provider:'test', model:'review' }])
   await assert.rejects(call('saveReviewSettings', { ...settings, model: 'unknown' }), /模型/)
   await assert.rejects(call('saveReviewSettings', { ...settings, limit: 0 }), /上限/)
+  await assert.rejects(call('saveReviewSettings', { ...settings, limit: 301 }), /上限/)
   const expectedSettings = (await call('snapshot')).evolution.settings
   await call('saveReviewSettings', { ...settings, auto: false })
   await assert.rejects(call('reviewNow', { expectedSettings }), /策略/)
@@ -86,6 +87,8 @@ test('新复盘只自动应用有依据的建议，旧版关闭自动应用也�
   await call('reviewAction', { reviewId: report.id, action: 'rollback' })
   assert.doesNotMatch(prompt(), /异步任务变更须核对/)
   assert.equal((await call('getAgentsMd')).text, ''); assert.equal((await call('snapshot')).library.length, 0)
+  await call('saveReviewSettings', { ...settings, limit: 300 })
+  assert.equal((await call('snapshot')).evolution.settings.limit, 300)
 })
 
 test('每日只整理一次，设置模型后自动增量和深度分别去重', async t => {
