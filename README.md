@@ -49,7 +49,7 @@
 
 首次配置：创建细粒度 GitHub 令牌，仅选择 `sanmiaohub/opc-dsh-market`，授予 Actions 读写权限。在 **opc-dsh** 的 Settings → Secrets and variables → Actions 中将它保存为仓库 Secret `OPC_MARKET_ACTIONS_TOKEN`，到期后在同一位置更新。不要将令牌写入代码或日志。
 
-发布时先确认正式提交已进入远端 `main`，再单独推送新建的正式标签（例如 `git push origin v0.7.0`）。[Notify OPC market](https://github.com/sanmiaohub/opc-dsh/actions/workflows/notify-market.yml) 请求市场仓库从 `main` 运行 [Publish OPC market](https://github.com/sanmiaohub/opc-dsh-market/actions/workflows/deploy.yml)。前者成功只表示请求已受理，发布结果以市场部署记录和[线上索引](https://sanmiaohub.github.io/opc-dsh-market/index.json)为准。
+发布时先确认正式提交已进入远端 `main`，再单独推送新建的正式标签（例如 `git push origin v0.7.1`）。[Notify OPC market](https://github.com/sanmiaohub/opc-dsh/actions/workflows/notify-market.yml) 请求市场仓库从 `main` 运行 [Publish OPC market](https://github.com/sanmiaohub/opc-dsh-market/actions/workflows/deploy.yml)。前者成功只表示请求已受理，发布结果以市场部署记录和[线上索引](https://sanmiaohub.github.io/opc-dsh-market/index.json)为准。
 
 普通分支推送、预发布标签和标签删除不会通知市场。需要补发时，在 Notify OPC market 选择 Run workflow → main；市场原有的每小时检查和手动部署保持不变。
 

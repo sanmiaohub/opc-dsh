@@ -130,13 +130,45 @@ function opcClient(send) {
   function runSummary(r, t) {
     const changed = [r.added, r.updated, r.merged, r.invalidated].some(n => n > 0)
     switch (r.result) {
-      case 'unchanged': return r.local ? t('本地校验完成，未调用模型','Local checks complete · no model calls') : t('无新增内容','No new material')
+      case 'unchanged': return r.local ? t('本地校验完成，未调用模型','Local checks complete · no model calls') :
+        r.running || r.skipped ? t('检查完成，部分会话已跳过','Checked · some chats skipped') : t('无新增内容','No new material')
       case 'limited': return t('已达额度，未完成部分下次继续','Limit reached · remaining work resumes next time')
       case 'failed': return t('复盘失败','Review failed')
       case 'cancelled': return t('已停止','Stopped')
       case 'completed': return changed ? t('已完成','Completed') : t('已完成，暂无新结论','Completed · no new conclusions')
       default: return t('结果未知','Result unavailable')
     }
+  }
+  function reviewFeedback(r, t) {
+    const parts = []
+    if (Number.isInteger(r.total)) parts.push(t(`已检查 ${r.total} 个会话`, `Checked ${r.total} chats`))
+    if (r.running) parts.push(t(`${r.running} 个运行中暂跳过`, `${r.running} busy and skipped`))
+    if (r.skipped) parts.push(t(`跳过 ${r.skipped} 个会话`, `Skipped ${r.skipped} chats`))
+    if (r.failed) parts.push(t(`${r.failed} 个失败`, `${r.failed} failed`))
+    if (r.pending) parts.push(t(`${r.pending} 个分片待处理`, `${r.pending} chunks pending`))
+    if (r.result === 'unchanged' && !r.local && !r.running && !r.skipped) {
+      parts.push(r.total === 0 ? t('没有可复盘的会话','No eligible chats') :
+        r.processed ? t('没有可提炼的材料','No material eligible for extraction') : t('暂无新增内容','No new material'))
+    } else if (r.local && r.result === 'unchanged') parts.push(t('未选模型，仅本地校验','No model selected · local checks only'))
+    else parts.push(runSummary(r, t))
+    if (r.calls === 0) parts.push(t('未消耗额度','No quota used'))
+    else if (r.calls > 0) parts.push(t(`调用模型 ${r.calls} 次`, `${r.calls} model calls`))
+    return parts.join(' · ')
+  }
+  function manualResult(at, job, result, t) {
+    if (job?.at === at && job.running) return null
+    if (job?.at === at && job.error) return { text: job.error, error: true }
+    if (result?.at === at && result.automatic === false) return { text: reviewFeedback(result, t), error: result.result === 'failed' }
+    return { text: t('手动复盘已结束，未能读取对应结果，请刷新核对。','Manual review ended. Refresh to check its result.') }
+  }
+  function reviewStatusText(job, latest, t) {
+    if (job.running || job.error) return ''
+    // The poll can finish before the full snapshot arrives. Never present the
+    // previous outcome as this review's answer, even if that refresh fails.
+    if (job.at && (!latest || job.at > latest.at)) return job.stage === '已达每日额度'
+      ? t('今日额度已用完，未启动复盘。','Daily limit reached. Review not started.')
+      : t('复盘已结束，结果尚未同步。若未更新，请刷新。','Review ended. Refresh if the result does not appear.')
+    return latest ? reviewFeedback(latest, t) : ''
   }
   function reviewResults({ lastRun, runs = [] }) {
     const latest = lastRun || runs[0]
@@ -190,7 +222,7 @@ function opcClient(send) {
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
   return { call, repoArgs, latest, candidates, filterFacts, libraryView, relatedFacts, verificationInfo, modelNotice,
-    settingsArgs, settingsPlan, reviewArgs, nextReview, runSummary, reviewResults, rebuildPlan, watchReview, watchSchedule, scheduleWindow, syncSummary }
+    settingsArgs, settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, scheduleWindow, syncSummary }
 }
 
 if (typeof window !== 'undefined') window.__ModuleLoader__.load({
@@ -199,7 +231,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
     const { call, repoArgs, latest, candidates, libraryView, relatedFacts, verificationInfo, modelNotice, settingsArgs,
-      settingsPlan, reviewArgs, nextReview, runSummary, reviewResults, rebuildPlan, watchReview, watchSchedule, syncSummary } = opcClient((path, init) => window.fetch(path, init))
+      settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, syncSummary } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
 .opc-dsh * {box-sizing:border-box;min-width:0}
@@ -532,7 +564,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const select = (label, value, options, update, disabled = false) => h('label', { className: 'field' }, label,
       h('select', { value, disabled, onChange: e => update(e.target.value) },
         ...options.map(([key, label]) => h('option', { key, value: key }, label))))
-    const date = at => at ? new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—'
+    const date = (at, timeStyle = 'short') => at ? new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle }) : '—'
     const labels = (t, key) => ({
       分析: t('分析','Analysis'), 迭代: t('迭代','Iteration'),
       business: t('业务规则','Business'), architecture: t('系统架构','Architecture'), api: t('接口资料','API'),
@@ -698,6 +730,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const { job = {}, settings } = snap.evolution
       const calls = job.running && Number.isInteger(job.calls) ? job.calls : snap.v2.runtime.calls
       const { latest, earlier } = reviewResults(snap.v2.runtime)
+      const feedback = reviewStatusText(job, latest, t)
       const review = t('立即复盘','Review now')
       const limited = !!settings.model && calls >= settings.limit
       const timing = (label, text) => h('div', null, h('small', null, label), strong(text))
@@ -706,14 +739,15 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           split(title(t('复盘进化','Reviews')), !job.running && btn(review, () => run(review, 'reviewNow', reviewArgs(snap, 'reviewNow')),
             blocked || limited || snap.sync?.running, true)),
           h('div', { className: 'review-timing' },
-            timing(t('上次复盘','Last review'), date(latest?.at || snap.v2.runtime.lastScanAt)),
+            timing(t('上次复盘','Last review'), date(latest?.at || snap.v2.runtime.lastScanAt, 'medium')),
             timing(t('下次自动复盘（北京时间）','Next automatic review (Beijing)'), nextReview(snap, t)),
             timing(t('今日调用 / 上限','Calls today / limit'), `${calls ?? '—'} / ${settings.limit}`)),
           split(muted(settings.model ? `${settings.provider} / ${settings.model}` : t('未选模型，仅在本地校验已有知识。','No model selected. Only existing knowledge is checked locally.')),
             btn(t('复盘设置','Review settings'), modelSettings, false, 'light')),
           draft && muted(t('有未保存的更改，复盘使用已保存的设置。','Reviews use saved settings, not unsaved changes.')),
           limited && !job.running && latest?.result !== 'limited' && muted(t('今日额度已用完，明天可继续。','Daily limit reached. Continue tomorrow.')),
-          progress),
+          progress,
+          feedback && h('div', { className: 'inset', role: 'status', key: latest?.at }, feedback)),
         latest && h('section', { className: 'card panel', 'aria-live': 'polite' },
           split(title(t('最近一次成果','Latest results')), row(pill(origin(latest, t)), strong(runSummary(latest, t)))),
           stats(changes(latest, t)),
@@ -875,6 +909,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         const [activeSetting, setActiveSetting] = useState('workspace')
         const viewport = useRef(null)
         const lock = useRef(false)
+        const manualReview = useRef(null)
         const alive = useRef(true)
         const root = snap?.workspace || ''
         const changed = path.trim() !== root
@@ -915,6 +950,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           const next = await call('snapshot', undefined, root, signal)
           if (!alive.current || signal?.aborted) return
           if (reset || next.workspace !== root) {
+            manualReview.current = null
             pendingSetting.current = ''
             setPath(next.workspace || '')
             setUrl(''); setInput(''); setSession(''); setTest('test'); setProd('prod')
@@ -924,6 +960,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           setAgents(null)
           if (next.evolution?.job?.running || next.sync?.running) setPollTick(tick => tick + 1)
           setSnap(next)
+          if (manualReview.current) {
+            const message = manualResult(manualReview.current.at, next.evolution?.job, next.v2?.runtime?.lastRun, t)
+            if (message) { manualReview.current = null; setNotice(message) }
+          }
         }
         useEffect(() => {
           alive.current = true
@@ -1047,7 +1087,12 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                     runtime: { calls: out.calls, runs: [], lastBackup: out.backup } } })
                 if (out.running) return
               } else if (after) after(out)
-              else if (method !== 'reviewNow') notify(out?.message || `${label} · ${t('完成', 'Done')}`)
+              else if (method === 'reviewNow') {
+                if (out.running) {
+                  manualReview.current = { at: out.at }
+                  notify(t('复盘已启动，正在检查项目会话…','Review started. Checking project chats…'))
+                } else notify(t('今日额度已用完，未启动复盘。','Daily limit reached. Review not started.'))
+              } else notify(out?.message || `${label} · ${t('完成', 'Done')}`)
               if (method === 'getAgentsMd' || method === 'getIndex') return
               if ((method === 'reviewNow' || method === 'cancelReview') && out.running) {
                 setSnap(prev => ({ ...prev, evolution: { ...prev.evolution, job: out } }))

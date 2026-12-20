@@ -245,16 +245,34 @@ function actionable(row) {
     (row.role === 'observation' && ['schema','code'].includes(row.proof?.kind) && recent(row.proof, Date.now()))
 }
 
-async function run(ctx, config, record, root, automatic, signal, progress, runtime) {
+// V2's cursor only proves the old extractor saw a session. Conversion carries
+// the day's spend, but not V3 model timestamps, runs or checkpoints.
+// Use the same path for direct upgrades and already converted 0.7.0 stores.
+function reconcileCursors(cwd, state, saved) {
+  if (state.sessionReviewV3) return
+  if (!saved && !state.lastBackup && !state.lastModelAt && !state.lastChangeAt && !state.runs.length &&
+      Object.keys(state.cursors).length && !listFacts(cwd).length) {
+    // Only the session reader changed; unrelated archive progress is not ours.
+    for (const id of Object.keys(state.cursors)) {
+      if (/^[\w-]{1,160}$/u.test(id)) delete state.cursors[id]
+    }
+  }
+  // This flag and the rewound cursors travel in the same atomic runtime write,
+  // before the first model call. A zero yield must never itself trigger replay.
+  state.sessionReviewV3 = true
+}
+
+async function run(ctx, config, record, root, job, signal, progress, runtime) {
   const cwd = record.workspace, ctl = ctx.sessionController, settings = settingsFor(record)
   const policy = { evidence: record.evidence === true, connectors: record.connectors, revoked: record.revoked }
   const scope = policy.evidence ? digest(['observations-v1', record.evidenceRevision, policy]) : undefined
   const { state, commit, guard } = runtime
-  const summary = { at: Date.now(), automatic, calls: 0, added: 0, updated: 0, invalidated: 0, merged: 0, processed: 0, sessions: 0 }
+  const summary = { at: job.at, automatic: job.automatic, calls: 0, added: 0, updated: 0, invalidated: 0, merged: 0, processed: 0, sessions: 0 }
   const failed = new Set(), processed = new Set()
   let limited = false, error = ''
   function finish(result, message) {
     summary.sessions = processed.size
+    if (summary.total !== undefined) Object.assign(summary, { failed: state.failed, pending: state.pending })
     state.lastRun = { ...summary, result, message, local: !settings.model }
     if (summary.calls || summary.invalidated) state.runs = [state.lastRun, ...state.runs.slice(0, 59)]
     commit()
@@ -265,6 +283,7 @@ async function run(ctx, config, record, root, automatic, signal, progress, runti
     config.assertWritable?.()
     const work = checkpoint(root, cwd)
     let saved = work.read()
+    if (settings.model) reconcileCursors(cwd, state, saved)
     const options = { ...policy, root, taskOnly: record.taskOnly === true, archives: false, refreshIds: new Set(state.refreshIds) }
     if (policy.evidence) {
       summary.invalidated = expireFacts(cwd, (verification, fact, sources) => {
@@ -290,6 +309,7 @@ async function run(ctx, config, record, root, automatic, signal, progress, runti
     const batch = await abortable(collectSources(ctl, cwd, state.cursors, signal, options), signal)
     signal.throwIfAborted()
     const { total, running, unchanged, skipped, sources } = batch
+    Object.assign(summary, { total, running, unchanged, skipped })
     Object.assign(state, { lastScanAt: Date.now(), total, running, unchanged, skipped, failed: batch.failed, processed: 0, pending: sources.length })
     progress('本地核验完成', 0, sources.length)
     if (!settings.model) {
@@ -434,7 +454,7 @@ export function projectReviews(ctx, config, lifetime, root) {
     const stop = AbortSignal.any([lifetime, job.controller.signal])
     jobs.set(cwd, job)
     const progress = (stage, processed, total) => Object.assign(job, { stage, processed, total, calls: runtime.state.calls })
-    job.done = run(ctx, config, record, root, automatic, stop, progress, runtime).then(result => {
+    job.done = run(ctx, config, record, root, job, stop, progress, runtime).then(result => {
       job.stage = result.message; job.error = result.error; job.processed = runtime.state.processed
       return result
     }, e => {

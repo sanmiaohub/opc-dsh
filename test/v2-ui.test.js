@@ -146,6 +146,37 @@ test('无调用检查独立展示，不让上次产生知识的复盘冒充本�
   assert.equal(reviewResults({ runs }).latest, runs[0])
 })
 
+test('手动复盘通知按批次匹配，短任务读完快照前不展示旧成果，不串入自动任务错误', () => {
+  const { manualResult, reviewStatusText } = client()
+  const last = { at: 1, automatic: false, result: 'completed', calls: 2 }
+  const r = { at: 2, automatic: false, result: 'unchanged', total: 18, unchanged: 18, calls: 0 }
+  assert.equal(manualResult(2, { running: true, at: 2 }, last, zh), null)
+  assert.equal(reviewStatusText({ running: true, at: 2 }, last, zh), '')
+  assert.match(reviewStatusText({ at: 2 }, last, zh), /尚未同步/)
+  const text = reviewStatusText({ at: 2 }, r, zh)
+  assert.equal(text, '已检查 18 个会话 · 暂无新增内容 · 未消耗额度')
+  assert.equal(manualResult(2, { at: 3, error: '其他错误' }, r, zh).text, text)
+  assert.equal(manualResult(2, { at: 3, running: true }, r, zh).text, text)
+  assert.match(manualResult(2, { at: 3 }, { ...r, at: 3, automatic: true }, zh).text, /未能读取/)
+  assert.equal(manualResult(2, { at: 2, error: '写入失败' }, last, zh).error, true)
+  assert.match(reviewStatusText({ at: 2, stage: '已达每日额度' }, last, zh), /未启动/)
+  assert.match(reviewStatusText({}, r, en), /Checked 18 chats.*No new material.*No quota used/)
+})
+
+test('区分未选模型、跳过、没有材料、已付费零产出、续跑与缺少统计的旧记录', () => {
+  const { reviewStatusText } = client()
+  const show = patch => reviewStatusText({}, { result: 'unchanged', calls: 0, ...patch }, zh)
+  assert.match(show({ local: true, pending: 1 }), /1 个分片待处理.*未选模型.*未消耗额度/)
+  assert.match(show({ running: 1, skipped: 2 }), /1 个运行中.*跳过 2 个会话/)
+  assert.match(show({ total: 0 }), /没有可复盘的会话/)
+  assert.match(show({ processed: 3 }), /没有可提炼的材料/)
+  assert.match(show({ result: 'completed', calls: 2 }), /暂无新结论.*调用模型 2 次/)
+  assert.match(show({ result: 'limited', pending: 4, calls: 1 }), /4 个分片待处理.*下次继续/)
+  assert.match(show({ result: 'failed', failed: 1 }), /1 个失败.*复盘失败/)
+  assert.match(show({ result: 'cancelled', calls: 1 }), /已停止.*调用模型 1 次/)
+  assert.doesNotMatch(show({ calls: undefined }), /已检查|未消耗|undefined/)
+})
+
 test('北京时间跨零点及两点刷新；驻留页面只探测只读状态、识别短任务和卸载取消', async () => {
   const midnight = Date.parse('2026-12-31T16:00:00Z')
   assert.notEqual(scheduleWindow(midnight - 1), scheduleWindow(midnight))

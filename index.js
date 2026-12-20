@@ -211,6 +211,12 @@ export function createWorkbench(ctx, root = defaultRoot) {
         repos.push({ ...repo, state: await repoState(repo.dir, workspace, signal) })
       }
     }
+    // Finish asynchronous reads before pairing the review result with job
+    // status. A short review can finish while the task list is loading.
+    let tasks = []
+    if (available) {
+      try { tasks = await listTasks(ctx, root, record, signal) } catch (error) { warning ||= error.message }
+    }
     let v2
     if (available) {
       try {
@@ -232,12 +238,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     } else if (workspace) {
       warning = warning || '当前工作空间不可用，请检查目录或切换工作空间'
     }
-    let tasks = []
-    if (available) {
-      try { tasks = await listTasks(ctx, root, record, signal) } catch (error) { warning ||= error.message }
-    }
-    // A batch may finish while querying the individual checkouts. Don't pair an
-    // idle scheduler with a stale result or issue an unbounded chain of reads.
+    // Do not issue an unbounded chain of reads when the project changes.
     const latest = config.get()
     if (latest !== record) {
       if (retry) return snapshot(_, latest, false)

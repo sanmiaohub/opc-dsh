@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setImmediate as tick } from 'node:timers/promises'
 import { createWorkbench } from '../index.js'
 import { openConfig } from '../src/config.js'
+import { digest } from '../src/extract.js'
 import { saveBinding } from '../src/sessions.js'
 import { temporary } from './temp.js'
 
@@ -154,6 +155,115 @@ test('自动初始化，未选模型只在本地核验；授权后提炼与核�
   await assert.rejects(f.review({ factId: first.id }), /刷新/)
   for (const method of ['factAction','factHistory','migrateKnowledge','restoreKnowledge','setEvidence']) {
     await assert.rejects(f.call(method, {}), /未知操作/)
+  }
+})
+
+// 0.7.0 carried V2 cursors and the day's spend into V3, but not lastModelAt.
+// Use sequenced projections so an inherited cursor really would skip the read.
+function inherited(f, patch = {}) {
+  const path = join(f.dir, 'runtime.json')
+  const state = JSON.parse(readFileSync(path))
+  const { evidenceRevision, evidence, connectors, revoked } = openConfig(f.root).get(f.cwd)
+  const evidenceScope = evidence ? digest(['observations-v1', evidenceRevision, { evidence, connectors, revoked }]) : undefined
+  const cursors = {}
+  for (const [id, { row, records }] of f.sessions) {
+    const seq = records.length
+    row.projections = { kind: 'sequenced', asOfSeq: seq }
+    cursors[id] = { seq, cut: seq, offset: 0, listedAt: row.updatedAt }
+  }
+  writeFileSync(path, JSON.stringify({ ...state, evidenceScope, cursors, calls: 1, ...patch }))
+  return path
+}
+
+test('升级空库：18 个未变会话重扫一次，零产出不重复扣费，保留当天用量和排除记录', async t => {
+  const f = await project(t)
+  for (let i = 1; i < 18; i++) f.append(`chat${i}`, '普通提问')
+  const lastRun = { at: 1, automatic: false, result: 'unchanged', calls: 0, processed: 0 }
+  const path = inherited(f, { lastRun, unchanged: 18, lastAutoDay: '2032-12-16' })
+  const state = JSON.parse(readFileSync(path))
+  state.cursors['archive:iterations/example/design.md'] = { length: 1, offset: 1 }
+  writeFileSync(path, JSON.stringify(state))
+  const decisions = readFileSync(join(f.dir, 'decisions.json'))
+  f.model.reply = () => []
+  const job = await f.review()
+  assert.equal(job.error, '')
+  const first = (await f.snap()).runtime
+  assert.equal(first.processed, 18)
+  assert.equal(first.lastRun.at, job.at)
+  assert.equal(first.lastRun.total, 18); assert.equal(first.lastRun.processed, 18)
+  assert.equal(first.calls, 2); assert.equal(first.lastAutoDay, '2032-12-16')
+  assert.equal(first.lastRun.added, 0); assert.equal(first.lastRun.calls, 1)
+  assert.deepEqual(readFileSync(join(f.dir, 'decisions.json')), decisions)
+  const { cursors } = JSON.parse(readFileSync(path))
+  assert.equal(Object.keys(cursors).length, 19)
+  assert.deepEqual(cursors['archive:iterations/example/design.md'], { length: 1, offset: 1 })
+  await f.review()
+  const next = (await f.snap()).runtime
+  assert.equal(next.lastRun.unchanged, 18); assert.equal(next.lastRun.calls, 0)
+  assert.equal(next.lastRun.result, 'unchanged'); assert.equal(next.runs.length, 1)
+  assert.equal(f.requests.length, 1)
+})
+
+test('升级空库：定时重扫达到额度，重启跨日仅续验，保留运行中会话供下次处理', async t => {
+  const f = await project(t, 2)
+  f.append('busy', preference).running = true
+  inherited(f)
+  await f.host.tick(Date.parse('2032-12-15T18:00Z')); await f.wait()
+  const first = (await f.snap()).runtime
+  assert.equal(first.lastRun.automatic, true); assert.equal(first.lastRun.result, 'limited')
+  assert.equal(first.lastRun.running, 1); assert.equal(first.lastRun.pending, 1)
+  assert.deepEqual(f.requests.map(p => p.mode), ['extract'])
+  assert.match((await f.review()).stage, /额度/)
+  await f.close()
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 86400000)
+  const g = await setup(t, f.cwd, f.root)
+  for (const entry of f.sessions) g.sessions.set(...entry)
+  await g.review()
+  assert.deepEqual(g.requests.map(p => p.mode), ['verify'])
+  assert.equal((await g.snap()).facts.length, 1)
+  g.sessions.get('busy').row.running = false
+  g.model.reply = p => [pref(p.rows[0])]
+  await g.review()
+  assert.equal((await g.snap()).facts.length, 2)
+})
+
+test('升级空库：取消后只继续未完成会话，零请求批次也持久化纠偏标记', async t => {
+  const f = await setup(t)
+  await f.call('saveReviewSettings', settings)
+  f.append('a', '普通提问')
+  const path = inherited(f)
+  await f.review()
+  assert.equal((await f.snap()).runtime.lastRun.processed, 1)
+  assert.equal(f.requests.length, 0)
+  assert.equal(JSON.parse(readFileSync(path)).sessionReviewV3, true)
+  f.append('b', preference)
+  const started = Promise.withResolvers()
+  f.model.reply = () => { started.resolve(); return new Promise(() => {}) }
+  await f.call('reviewNow'); await started.promise
+  await f.call('cancelReview'); await f.wait()
+  const cancelled = (await f.snap()).runtime.lastRun
+  assert.equal(cancelled.result, 'cancelled'); assert.equal(cancelled.unchanged, 1)
+  assert.equal(cancelled.pending, 1); assert.equal(cancelled.calls, 1)
+  f.model.reply = () => []
+  await f.review()
+  assert.equal((await f.snap()).runtime.lastRun.unchanged, 1)
+  assert.equal(f.requests.length, 2)
+})
+
+test('健康的 0.7.0 已复盘零产出及非空库，均不重新发送会话', async t => {
+  for (const empty of [true, false]) {
+    const f = await project(t)
+    if (empty) f.model.reply = () => []
+    await f.review()
+    const before = f.requests.length
+    const path = inherited(f, { sessionReviewV3: undefined, runs: [], lastChangeAt: undefined, lastModelAt: empty ? Date.now() : undefined })
+    const state = JSON.parse(readFileSync(path))
+    state.cursors['archive:legacy'] = { offset: 1 }
+    writeFileSync(path, JSON.stringify(state))
+    await f.review()
+    assert.equal(f.requests.length, before)
+    assert.equal((await f.snap()).runtime.lastRun.unchanged, 1)
   }
 })
 

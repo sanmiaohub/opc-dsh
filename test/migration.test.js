@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { temporary } from './temp.js'
 import { registerWorkspace, workspaceFormat } from '../src/schema.js'
 import { listFacts } from '../src/facts.js'
+import { projectReviews, runtimeInfo } from '../src/project-reviews.js'
 import { blocked } from '../src/verification.js'
 import { blockedDecisions, ensureKnowledge, legacyBudget, migrationStatus } from '../src/migration.js'
 
@@ -56,6 +57,36 @@ function fixture(cwd) {
   write(cwd, `${old}/usage.json`, { schemaVersion: 1, automatic: 4, searches: 3, reads: 2, feedback: 0, useful: 0, outdated: 0, incorrect: 0 })
   return dir
 }
+
+test('V2 直升空库：转换和本地检查不调用模型，选定模型后才重扫旧进度一次', async () => {
+  const cwd = setup(), profile = temporary('direct-upgrade')
+  fixture(cwd)
+  const db = { schemaVersion: 2, facts: [], history: [], sources: [] }
+  write(cwd, `${old}/facts.json`, { ...db, checksum: sha(json(db)) })
+  const record = { workspace: cwd, knowledgeV2: true, evidence: false }
+  ensureKnowledge(cwd, record)
+  const reads = [], calls = []
+  const ctx = { sessionController: {
+    list: () => ({ items: [{ sessionId: 'other', cwd, updatedAt: 1, projections: { kind: 'sequenced', asOfSeq: 3 } }] }),
+    events({ address }) {
+      reads.push(address.sessionId)
+      return { cursor: 3, records: [{ event: { seq: 3, type: 'user/message', data: {
+        source: { kind: 'user' }, content: [{ type: 'text', text: '以后默认先说结论。' }] } } }] }
+    },
+  }, get: () => ({ async *stream() {
+    calls.push(1)
+    yield { type: 'text-delta', text: '{"changes":[]}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } }) }
+  const reviews = projectReviews(ctx, { get: () => record }, new AbortController().signal, profile)
+  const run = async () => { reviews.start(record); assert.equal((await reviews.wait(cwd)).failed, false) }
+  await run()
+  assert.deepEqual(reads, []); assert.equal(calls.length, 0)
+  record.review = { provider: 'local', model: 'mock', limit: 30 }
+  await run(); assert.equal(runtimeInfo(record).lastRun.processed, 1)
+  await run(); assert.equal(runtimeInfo(record).lastRun.unchanged, 1)
+  assert.equal(calls.length, 1); assert.deepEqual([...new Set(reads)], ['other'])
+})
 
 test('无标记和旧骨架都直接启用；只读状态不新建文件，兼容升级不改数据', () => {
   for (const [version, cwd] of [temporary('empty'), setup()].entries()) {
