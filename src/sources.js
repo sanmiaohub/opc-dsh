@@ -17,9 +17,13 @@ const stamp = value => natural(value) ? value : 0
 const eligible = (row, cwd) => row?.cwd === cwd && !row.blank && row.origin !== 'subagent' &&
   typeof row.sessionId === 'string' && /^[\w-]{1,160}$/.test(row.sessionId) && row.sessionId !== '__proto__'
 
+const allowArchives = options => !options.sessionIds && !options.taskOnly && options.archives !== false
+
 // Legacy task-only profiles have not granted access to ordinary sessions.
 // Gate history reads themselves, not just the rows sent to the provider.
 export function authorizedSource(cwd, id, options) {
+  if (id.startsWith('archive:')) return allowArchives(options)
+  if (options.sessionIds && !options.sessionIds.has(id)) return false
   if (!options.taskOnly) return true
   const binding = options.root && sessionBinding(options.root, id)
   if (binding?.workspace !== cwd) return false
@@ -54,7 +58,8 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
     while (pos < text.length) {
       if (line % 256 === 0) await checkpoint()
       const newline = text.indexOf('\n', pos), end = newline < 0 ? text.length : newline
-      if (sensitive.test(text.slice(text.lastIndexOf('\n', pos - 1) + 1, end))) pos = end
+      const original = text.slice(text.lastIndexOf('\n', pos - 1) + 1, end)
+      if (sensitive.test(original) || /\bsession-[\w-]+|(?:cookie|credential|access[-_ ]?key)["'\s]*：/iu.test(original)) pos = end
       while (pos < end) {
         const from = pos
         pos = Math.min(end, pos + 900)
@@ -182,7 +187,12 @@ function document(cwd, id) {
   } finally { closeSync(file) }
 }
 
-async function collectArchives(cwd, cursors, signal, result, checkpoint) {
+function skipEmpty(result) {
+  result.empty++
+  result.skipped++
+}
+
+async function collectArchives(cwd, cursors, signal, result, checkpoint, includeInTotal) {
   for (const [kind, names] of Object.entries(archives)) {
     const base = join(cwd, '.workbench', kind)
     let folders
@@ -198,14 +208,21 @@ async function collectArchives(cwd, cursors, signal, result, checkpoint) {
         const id = `archive:${kind}/${folder.name}/${name}`
         try {
           const file = document(cwd, id)
-          if (!file?.text.trim()) continue
+          if (!file) continue
+          result.archives++
+          // Legacy callers used total as the session count even when collecting documents.
+          if (includeInTotal) result.total++
           const { text, hash, time } = file, previous = cursors[id]
-          if (text.includes('-----BEGIN') || text.includes('-----END')) { result.skipped++; continue }
+          if (!text.trim() || text.includes('-----BEGIN') || text.includes('-----END')) { skipEmpty(result); continue }
           // An append can reuse the committed prefix; edits to that prefix require a fresh pass.
           const resume = natural(previous?.length) && previous.length <= text.length && natural(previous.offset) &&
             previous.offset <= previous.length && previous.hash === digest(text.slice(0, previous.length))
           const entries = [{ text, time, role: 'archive', start: resume ? previous.offset : 0 }]
           const blocks = await chunks(id, 'archive', entries, { hash, length: text.length }, checkpoint)
+          if (!blocks.length) {
+            if (resume && previous.offset === text.length) result.unchanged++
+            else skipEmpty(result)
+          }
           for (const block of blocks) result.sources.push(block)
         } catch { signal.throwIfAborted(); result.failed++ }
       }
@@ -216,25 +233,24 @@ async function collectArchives(cwd, cursors, signal, result, checkpoint) {
 export async function collectSources(controller, cwd, cursors = {}, signal = new AbortController().signal, options = {}) {
   signal.throwIfAborted()
   if (realpathSync(cwd) !== cwd) throw Error('工作空间路径已变化')
-  const result = { sources: [], total: 0, unchanged: 0, running: 0, skipped: 0, failed: 0 }
+  const result = { sources: [], total: 0, archives: 0, unchanged: 0, running: 0, skipped: 0, migrationRequired: 0, empty: 0, failed: 0 }
   const checkpoint = checkpoints(signal)
   const { items } = await controller.list({}, signal) // An unavailable list must not look like empty history.
   signal.throwIfAborted()
   for (const row of items) {
-    if (!eligible(row, cwd) || (options.sessionIds && !options.sessionIds.has(row.sessionId)) ||
-        !authorizedSource(cwd, row.sessionId, options)) continue
+    if (!eligible(row, cwd) || !authorizedSource(cwd, row.sessionId, options)) continue
     await checkpoint()
     result.total++
     if (row.running) { result.running++; continue }
-    if (row.formatStatus === 'migration-required') { result.skipped++; continue }
+    if (row.formatStatus === 'migration-required') { result.migrationRequired++; result.skipped++; continue }
     try {
       const previous = Object.hasOwn(cursors, row.sessionId) ? cursors[row.sessionId] : undefined
       const blocks = await sessionChunks(controller, row, previous, signal, checkpoint, options)
-      if (!blocks.length) previous ? result.unchanged++ : result.skipped++
+      if (!blocks.length) previous ? result.unchanged++ : skipEmpty(result)
       for (const block of blocks) result.sources.push(block)
     } catch { signal.throwIfAborted(); result.failed++ }
   }
-  if (!options.sessionIds && !options.taskOnly && options.archives !== false) await collectArchives(cwd, cursors, signal, result, checkpoint)
+  if (allowArchives(options)) await collectArchives(cwd, cursors, signal, result, checkpoint, options.archives === true)
   signal.throwIfAborted()
   return result
 }

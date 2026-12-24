@@ -6,6 +6,7 @@ export function settingsFor(record) {
 export function checkSettings(record, args) {
   const expected = args?.expectedSettings
   if ((expected && Object.entries(settingsFor(record)).some(([k, v]) => expected[k] !== v)) ||
+      (args?.expectedArchives !== undefined && args.expectedArchives !== !!record.reviewArchives) ||
       (args?.expectedDaily !== undefined && args.expectedDaily !== !!record.daily)) {
     throw Error('复盘模型、策略或日程已变更，请刷新并核对后再试')
   }
@@ -25,6 +26,7 @@ export async function validateSettings(llm, args) {
   const { provider, model, limit } = settings
   if (!args || typeof provider !== 'string' || typeof model !== 'string' || !!model !== !!provider ||
       !Number.isInteger(limit) || limit < 1 || limit > 300 ||
+      (args.reviewArchives !== undefined && typeof args.reviewArchives !== 'boolean') ||
       (args.allowEvidence !== undefined && typeof args.allowEvidence !== 'boolean')) {
     throw Error('请检查复盘模型与每日调用上限（1–300）')
   }

@@ -77,16 +77,26 @@ function opcClient(send) {
     if (!item.scope?.trim()) return []
     return facts.filter(f => currentFact(f) && f.id !== item.id && f.category === item.category && f.scope === item.scope).slice(0, 5)
   }
-  function settingsArgs({ provider, model, limit }) {
+  function settingsArgs({ provider, model, limit, reviewArchives }, restricted = false) {
     limit = Number(limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > 300) return null
-    return { provider, model, limit, auto: !!model, ...(model ? { allowEvidence: true } : {}) }
+    return { provider, model, limit, auto: !!model, ...(model ? { allowEvidence: true } : {}),
+      ...(typeof reviewArchives === 'boolean' ? { reviewArchives: !!model && !restricted && reviewArchives } : {}) }
   }
   function reviewArgs(snap, method, value) {
-    const expectedSettings = snap.evolution.settings
-    if (method === 'reviewNow') return { expectedSettings }
-    if (method === 'setDaily') return { enabled: value, expectedSettings }
-    return { ...value, expectedSettings, expectedDaily: snap.daily }
+    const expected = { expectedSettings: snap.evolution.settings }
+    if (typeof snap.v2?.reviewArchives === 'boolean') expected.expectedArchives = snap.v2.reviewArchives
+    if (method === 'reviewNow') return expected
+    if (method === 'setDaily') return { enabled: value, ...expected }
+    return { ...value, ...expected, expectedDaily: snap.daily }
+  }
+  function historyNotice(t) {
+    return t('首次回补可能重新分析已授权的历史会话并计费，受每日调用上限限制。未核验的线索仅供查看，不参与知识召回。',
+      'Initial backfill may reprocess authorized chats and incur charges within the daily limit. Unverified leads are for review only and excluded from recall.')
+  }
+  function archiveNotice(t) {
+    return t('复盘会将筛选、脱敏后的分析结论和迭代归档片段发送给所选模型提供商，内容仍可能含敏感信息。首次回补归档可能计费。',
+      'Reviews send selected, redacted excerpts from analysis conclusions and iteration archives to the chosen model provider. Sensitive information may remain. Initial archive backfill may incur charges.')
   }
   function modelNotice(t) {
     return t('保存模型后，复盘会将本项目会话（含历史和直接新建的会话）中筛选出的内容和相关知识脱敏后，分批发送给所选提供商。核验依据仅包括引用的代码片段、历史只读工具返回的表结构和用户明确的长期偏好。不会主动访问数据库，也不把临时统计作为工具证据发送。会话片段仍可能含有统计或敏感信息。提炼和验证分别消耗额度，失败或停止也可能计费。\n\n授权也覆盖同项目普通会话：召回的结论可能随上下文发送给当前会话模型。停用复盘模型或日程不会关闭召回。',
@@ -95,7 +105,8 @@ function opcClient(send) {
   function settingsPlan(snap, args, t) {
     return [snap.workspace, `${args.provider} / ${args.model} · ${t(`每日最多 ${args.limit} 次`, `Up to ${args.limit} calls per day`)}`,
       snap.daily ? t('每日自动复盘 · 北京时间 02:00，若今日尚未运行，过点后可能立即开始并计费。','Daily reviews · 02:00 Beijing time. If still due today, the review may start immediately and incur charges.') : t('仅手动复盘','Manual reviews only'),
-      modelNotice(t), t('允许按此范围复盘并保存设置？','Allow these reviews and save settings?')].join('\n\n')
+      modelNotice(t), historyNotice(t), ...(args.reviewArchives ? [archiveNotice(t)] : []),
+      t('允许按此范围复盘并保存设置？','Allow these reviews and save settings?')].join('\n\n')
   }
   function nextReview(snap, t, now = Date.now()) {
     if (!snap.daily) return t('已关闭','Off')
@@ -128,10 +139,13 @@ function opcClient(send) {
     return () => { ctrl.abort(); clock.clearInterval(timer) }
   }
   function runSummary(r, t) {
-    const changed = [r.added, r.updated, r.merged, r.invalidated].some(n => n > 0)
+    const changed = [r.added, r.updated, r.merged, r.invalidated, r.cluesAdded].some(n => n > 0)
     switch (r.result) {
-      case 'unchanged': return r.local ? t('本地校验完成，未调用模型','Local checks complete · no model calls') :
-        r.running || r.skipped ? t('检查完成，部分会话已跳过','Checked · some chats skipped') : t('无新增内容','No new material')
+      case 'unchanged':
+        if (r.local) return t('本地校验完成，未调用模型','Local checks complete · no model calls')
+        if (r.filtered) return t('新增分片不含可提取材料，未调用模型','No extractable material in new chunks · no model calls')
+        if (r.message || r.processed || r.running || r.skipped) return t(r.message || '无新增可核验内容，未调用模型','No new verifiable material · no model calls')
+        return t('无新增内容','No new material')
       case 'limited': return t('已达额度，未完成部分下次继续','Limit reached · remaining work resumes next time')
       case 'failed': return t('复盘失败','Review failed')
       case 'cancelled': return t('已停止','Stopped')
@@ -141,12 +155,19 @@ function opcClient(send) {
   }
   function reviewFeedback(r, t) {
     const parts = []
-    if (Number.isInteger(r.total)) parts.push(t(`已检查 ${r.total} 个会话`, `Checked ${r.total} chats`))
+    if (Number.isInteger(r.total)) parts.push(r.archives > 0 ?
+      t(`已检查 ${r.total - r.archives} 个会话、${r.archives} 份归档`, `Checked ${r.total - r.archives} chats and ${r.archives} archives`) :
+      t(`已检查 ${r.total} 个会话`, `Checked ${r.total} chats`))
+    if (r.unchanged && (r.unchanged !== r.total || Number.isInteger(r.filtered))) parts.push(t(`${r.unchanged} 项无变化`, `${r.unchanged} unchanged`))
     if (r.running) parts.push(t(`${r.running} 个运行中暂跳过`, `${r.running} busy and skipped`))
-    if (r.skipped) parts.push(t(`跳过 ${r.skipped} 个会话`, `Skipped ${r.skipped} chats`))
+    if (r.skipped) parts.push(r.archives ? t(`跳过 ${r.skipped} 项`, `Sources skipped: ${r.skipped}`) : t(`跳过 ${r.skipped} 个会话`, `Chats skipped: ${r.skipped}`))
+    if (r.migrationRequired) parts.push(t(`${r.migrationRequired} 个会话需迁移`, `Chats requiring migration: ${r.migrationRequired}`))
+    if (r.empty) parts.push(t(`${r.empty} 项无可用内容`, `Sources without usable content: ${r.empty}`))
+    if (r.filtered) parts.push(t(`${r.filtered} 个分片未送模型分析`, `Chunks not sent to the model: ${r.filtered}`))
+    if (r.cluesAdded) parts.push(t(`新增 ${r.cluesAdded} 条待核验线索`, `New unverified leads: ${r.cluesAdded}`))
     if (r.failed) parts.push(t(`${r.failed} 个失败`, `${r.failed} failed`))
     if (r.pending) parts.push(t(`${r.pending} 个分片待处理`, `${r.pending} chunks pending`))
-    if (r.result === 'unchanged' && !r.local && !r.running && !r.skipped) {
+    if (r.result === 'unchanged' && !r.local && !r.running && !r.skipped && !r.filtered && (!r.message || r.total === 0)) {
       parts.push(r.total === 0 ? t('没有可复盘的会话','No eligible chats') :
         r.processed ? t('没有可提炼的材料','No material eligible for extraction') : t('暂无新增内容','No new material'))
     } else if (r.local && r.result === 'unchanged') parts.push(t('未选模型，仅本地校验','No model selected · local checks only'))
@@ -221,7 +242,7 @@ function opcClient(send) {
     timer = clock.setTimeout(read, 1200)
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
-  return { call, repoArgs, latest, candidates, filterFacts, libraryView, relatedFacts, verificationInfo, modelNotice,
+  return { call, repoArgs, latest, candidates, filterFacts, libraryView, relatedFacts, verificationInfo, modelNotice, historyNotice, archiveNotice,
     settingsArgs, settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, scheduleWindow, syncSummary }
 }
 
@@ -230,7 +251,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
-    const { call, repoArgs, latest, candidates, libraryView, relatedFacts, verificationInfo, modelNotice, settingsArgs,
+    const { call, repoArgs, latest, candidates, libraryView, relatedFacts, verificationInfo, modelNotice, historyNotice, archiveNotice, settingsArgs,
       settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, syncSummary } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
@@ -412,6 +433,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .review-list {display:grid;gap:0;list-style:none;margin:0;padding:0 18px}
 .opc-dsh .review-list>li {padding:14px 0;display:grid;gap:5px}
 .opc-dsh .review-list>li+li {border-top:1px solid var(--line)}
+.opc-dsh .review-clues {max-height:24rem;overflow:auto;overflow-wrap:anywhere}
+.opc-dsh .review-clues .pill {justify-self:start}
 @container (max-width:960px) {
   .opc-dsh .grid {grid-template-columns:1fr}
   .opc-dsh .hero {padding:22px 24px;min-height:174px}
@@ -722,6 +745,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       return h('ol', { className: 'card review-list' }, ...runs.map((r, i) => h('li', { key: `${r.at}-${i}` },
         split(row(h('time', null, date(r.at)), h('small', null, origin(r, t))), strong(runSummary(r, t))),
         row(...changes(r, t).map(([label, n]) => h('small', { key: label }, `${label} ${n ?? '—'}`)),
+          r.cluesAdded > 0 && h('small', null, t(`新增线索 ${r.cluesAdded}`, `${r.cluesAdded} new leads`)),
           h('small', null, t(`调用 ${r.calls ?? '—'} 次`, `${r.calls ?? '—'} calls`))))))
     }
 
@@ -730,6 +754,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const { job = {}, settings } = snap.evolution
       const calls = job.running && Number.isInteger(job.calls) ? job.calls : snap.v2.runtime.calls
       const { latest, earlier } = reviewResults(snap.v2.runtime)
+      const { clues = [] } = snap.v2.runtime
       const feedback = reviewStatusText(job, latest, t)
       const review = t('立即复盘','Review now')
       const limited = !!settings.model && calls >= settings.limit
@@ -744,6 +769,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             timing(t('今日调用 / 上限','Calls today / limit'), `${calls ?? '—'} / ${settings.limit}`)),
           split(muted(settings.model ? `${settings.provider} / ${settings.model}` : t('未选模型，仅在本地校验已有知识。','No model selected. Only existing knowledge is checked locally.')),
             btn(t('复盘设置','Review settings'), modelSettings, false, 'light')),
+          settings.model && muted(historyNotice(t)),
+          settings.model && snap.v2.reviewArchives && muted(archiveNotice(t)),
           draft && muted(t('有未保存的更改，复盘使用已保存的设置。','Reviews use saved settings, not unsaved changes.')),
           limited && !job.running && latest?.result !== 'limited' && muted(t('今日额度已用完，明天可继续。','Daily limit reached. Continue tomorrow.')),
           progress,
@@ -753,6 +780,11 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           stats(changes(latest, t)),
           muted(t(`处理 ${latest.processed ?? '—'} 个分片 · 调用 ${latest.calls ?? '—'} 次`, `${latest.processed ?? '—'} chunks processed · ${latest.calls ?? '—'} calls`)),
           latest.result === 'failed' && !job.error && latest.message && h('p', { className: 'bad' }, latest.message)),
+        clues.length > 0 && h('details', { className: 'card panel' },
+          h('summary', null, t(`待核验线索（${clues.length}）`, `Unverified leads (${clues.length})`)),
+          muted(t('这些内容由模型提取，未经核验，不作为事实，也不会自动召回。','These model suggestions are not verified facts and are excluded from recall.')),
+          h('ul', { className: 'review-list review-clues' }, ...clues.map(({ category, text }, i) =>
+            h('li', { key: i }, pill(labels(t, category)), h('p', null, text))))),
         (!latest || earlier.length > 0) && h('section', { className: 'section' },
           h('div', { className: 'section-head' }, title(t('复盘历史','Review history'))), h(RunList, { t, runs: earlier })))
     }
@@ -769,8 +801,8 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       }
       const backup = snap.v2.runtime.lastBackup
       return h('details', { className: 'maintenance' }, h('summary', null, t('高级维护','Advanced maintenance')),
-        inset(muted(t('先在项目内备份，再清空知识、复盘记录和统计，从已授权的项目会话重新生成。中断后可继续复盘，无需再次清空。',
-          'Back up locally, clear entries, review records and counts, then rebuild from authorized project chats. Resume interrupted work with a normal review.')),
+        inset(muted(t('先在项目内备份，再清空知识、线索、复盘记录和统计，从已授权的项目会话及单独授权的归档重新生成。中断后可继续复盘，无需再次清空。',
+          'Back up locally, clear entries, leads, review records and counts, then rebuild from authorized chats and separately authorized archives. Resume interrupted work with a normal review.')),
           backup && muted(`${t('最近备份','Latest backup')}: ${backup}`),
           draft ? muted(t('请先保存或放弃复盘设置更改。','Save or discard review settings first.')) : plan.reason && muted(plan.reason),
           h('div', { className: 'end' }, btn(label, confirmRebuild, blocked || !!draft || !plan.args, 'bad'))))
@@ -824,31 +856,39 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         return () => ctrl.abort()
       }, [root, attempt])
       const current = snap.evolution.settings
-      const settings = draft || current
+      const settings = draft || { ...current, reviewArchives: snap.v2?.reviewArchives }
       const change = values => setDraft({ ...settings, ...values })
-      const args = settingsArgs(settings)
+      const limited = snap.v2?.taskOnly || !snap.v2?.evidence
+      const args = settingsArgs(settings, limited)
       const routes = models || []
       const selected = routes.findIndex(m => m.provider === settings.provider && m.model === settings.model)
       const options = [['', t('停用模型复盘','Disable model reviews')], ...routes.map((m, i) => [String(i), `${m.provider} / ${m.model}`])]
       if (settings.model && selected < 0) options.push(['-1', `${settings.provider} / ${settings.model}`])
       const disabled = blocked || !!busy || snap.evolution.job?.running
       const save = t('保存复盘设置','Save review settings')
-      const limited = snap.v2?.taskOnly || !snap.v2?.evidence
       return h('section', { className: 'card panel', id: 'opc-setting-model' },
         h('div', { className: 'split' },
           h('h2', null, icon('clock', 20), t('知识与复盘', 'Knowledge & reviews')),
           btn(t('刷新模型','Reload models'), () => setAttempt(attempt + 1), !models && !error, 'light')),
         limited && muted(t('目前仅使用原授权材料。选择模型并确认保存后，才会使用以下完整范围。', 'Only previously authorized material is used. Choose a model and confirm saving to allow the full scope below.')),
         h('p', { style: { whiteSpace: 'pre-line' } }, modelNotice(t)),
+        muted(historyNotice(t)),
         h('div', { className: 'fields' },
           h('label', { className: 'field long' }, t('DSH 模型', 'DSH model'),
             h('select', { value: settings.model ? String(selected) : '', disabled, onChange: e => {
               const value = e.target.value
-              if (value === '') change({ provider: '', model: '', auto: false })
+              if (value === '') change({ provider: '', model: '', auto: false, reviewArchives: false })
               else if (routes[value]) change({ provider: routes[value].provider, model: routes[value].model })
             } }, ...options.map(([key, label]) => h('option', { key, value: key }, label)))),
           h('label', { className: 'field' }, t('每日调用上限（1–300）', 'Daily call limit (1–300)'),
             h('input', { type: 'number', min: 1, max: 300, step: 1, disabled, value: settings.limit, onChange: e => change({ limit: e.target.value }) }))),
+        h('label', { className: 'row' },
+          h('input', { type: 'checkbox', checked: !!settings.model && !limited && settings.reviewArchives === true,
+            disabled: disabled || !settings.model || limited || typeof snap.v2?.reviewArchives !== 'boolean',
+            onChange: e => change({ reviewArchives: e.target.checked }) }),
+          t('单独授权复盘项目归档（可选）','Include project archives in reviews (optional)')),
+        muted(archiveNotice(t)),
+        limited && muted(t('请先确认并保存项目会话授权，再单独启用归档。','Confirm and save project chat permissions before enabling archives separately.')),
         error ? h('p', { className: 'bad', role: 'alert' }, error) : !models ? h('p', { className: 'muted' }, t('正在读取 DSH 模型…','Loading DSH models…')) :
           !models.length ? h('p', { className: 'muted' }, t('没有可用模型，请先在 DSH 配置模型。','No models found. Configure a model in DSH first.')) :
             settings.model && selected < 0 && h('p', { className: 'muted' }, t('当前模型不在列表中，请重新选择。','The selected model is unavailable. Select another.')),

@@ -224,6 +224,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
         v2 = { migration }
         if (migration.ready && enabled(record)) {
           v2.evidence = record.evidence === true
+          v2.reviewArchives = record.reviewArchives === true
           v2.taskOnly = !!record.taskOnly
           v2.rebuildRevision = rebuildRevision(record)
           v2.facts = projectFacts(record)
@@ -389,7 +390,9 @@ export function createWorkbench(ctx, root = defaultRoot) {
         (review.provider !== record.review?.provider || review.model !== record.review?.model)) {
         throw Error('复盘模型已更改，请确认资料发送范围')
       }
-      config.save({ review, ...(expand ? { evidence: true, taskOnly: false, evidenceRevision: randomUUID() } : {}) })
+      const reviewArchives = args.reviewArchives ?? (record.reviewArchives === true)
+      if (reviewArchives && (record.taskOnly || !record.evidence || !review.model)) throw Error('请先授权项目会话并选择模型，再开启归档复盘')
+      config.save({ review, reviewArchives, ...(expand ? { evidence: true, taskOnly: false, evidenceRevision: randomUUID() } : {}) })
       if (expand) await refreshRecall()
       return { ok: true, settings: review, message: '已保存复盘设置' }
     }),

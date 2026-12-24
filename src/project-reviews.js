@@ -69,7 +69,8 @@ function load(cwd) {
   try { state = JSON.parse(previous) } catch { corrupt() }
   if (state?.version !== formats.knowledge || !/^\d{4}-\d\d-\d\d$/u.test(state.day) || ![state.calls,state.inputTokens,state.outputTokens].every(int) ||
       !state.cursors || typeof state.cursors !== 'object' || Array.isArray(state.cursors) || !Array.isArray(state.runs) ||
-      (state.refreshIds !== undefined && !Array.isArray(state.refreshIds))) corrupt()
+      (state.refreshIds !== undefined && !Array.isArray(state.refreshIds)) ||
+      (state.clues !== undefined && (!Array.isArray(state.clues) || state.clues.some(c => typeof c?.text !== 'string' || typeof c.category !== 'string')))) corrupt()
   state.cursors = Object.assign(Object.create(null), state.cursors)
   rollDay(state)
   function guard() {
@@ -89,6 +90,7 @@ function load(cwd) {
 export function runtimeInfo(record) {
   const { state } = load(record.workspace)
   const out = { limit: settingsFor(record).limit, runs: state.runs, lastRun: state.lastRun, lastAutoDay: state.lastAutoDay }
+  out.clues = (state.clues ?? []).filter(c => !c.archive || record.reviewArchives === true).map(({ category, text }) => ({ category, text }))
   if (typeof state.lastBackup === 'string' && /^rebuild-\d+-[a-f0-9-]{36}$/u.test(state.lastBackup)) {
     out.lastBackup = `.workbench/backups/${state.lastBackup}/knowledge`
   }
@@ -121,9 +123,9 @@ function checkpoint(root, cwd) {
   function resume(saved, input) {
     const changes = saved.changes.map(c => c?.category === 'preference'
       ? { ...c, text: input.refs.get(c.evidence?.[0])?.text } : c)
-    return JSON.stringify({ changes })
+    return JSON.stringify({ changes, clues: saved.clues })
   }
-  function save(id, fingerprint, items, input) {
+  function save(id, fingerprint, items, input, clues) {
     const refs = new Map([...input.refs].map(([k,r]) => [r.ref,k]))
     const known = new Map([...input.known].map(([k,f]) => [f.id,k]))
     // Only structured, filtered claims and local labels. No raw responses,
@@ -131,7 +133,7 @@ function checkpoint(root, cwd) {
     const changes = items.map(({ key, category, scope, title, text, op, targetId, evidence }) =>
       ({ key, category, scope, title, text: category === 'preference' ? undefined : text,
         op, targetId: known.get(targetId), evidence: evidence.map(ref => refs.get(ref)) }))
-    const data = JSON.stringify({ at: Date.now(), source: digest(id), fingerprint, changes })
+    const data = JSON.stringify({ at: Date.now(), source: digest(id), fingerprint, changes, clues })
     if (Buffer.byteLength(data) > max) throw Error('复盘进度超过上限')
     if (!stat(dir)) mkdirSync(dir, { mode: 0o700, recursive: true })
     exists()
@@ -149,7 +151,7 @@ export function rebuildRevision(record) {
     return s && `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}`
   })
   return digest([cwd, stamp, today(), settingsFor(record), !!record.daily, !!record.evidence, !!record.taskOnly,
-    record.evidenceRevision, record.connectors, record.revoked])
+    record.evidenceRevision, record.connectors, record.revoked, record.reviewArchives])
 }
 
 function checkStore(dir) {
@@ -238,21 +240,20 @@ function fingerprint(input, scope, settings, state) {
     [...input.known.values()].map(f => [f.id, f.version])])
 }
 
-// Without an observed schema/code read or an explicit preference, neither
-// verification route is possible. Don't search facts or call the provider.
-function actionable(row) {
-  return (row.role === 'user' && row.complete && preferenceText(row.text)) ||
+// Answers and authorized documents can yield isolated excerpts, never proof.
+function actionable(row, discover) {
+  return (discover && ['answer','archive'].includes(row.role) && row.text.length >= 8 && !preferenceText(row.text)) ||
+    (row.role === 'user' && row.complete && preferenceText(row.text)) ||
     (row.role === 'observation' && ['schema','code'].includes(row.proof?.kind) && recent(row.proof, Date.now()))
 }
 
-// V2's cursor only proves the old extractor saw a session. Conversion carries
-// the day's spend, but not V3 model timestamps, runs or checkpoints.
-// Use the same path for direct upgrades and already converted 0.7.0 stores.
+// Neither V2 offsets nor 0.7.1's sessionReviewV3 prove a model saw the answers.
+// Only rewind untouched empty stores, once, without resetting daily spend.
 function reconcileCursors(cwd, state, saved) {
-  if (state.sessionReviewV3) return
+  if (state.discoveryV1) return
   if (!saved && !state.lastBackup && !state.lastModelAt && !state.lastChangeAt && !state.runs.length &&
       Object.keys(state.cursors).length && !listFacts(cwd).length) {
-    // Only the session reader changed; unrelated archive progress is not ours.
+    // Archives have a separate opt-in and migration marker.
     for (const id of Object.keys(state.cursors)) {
       if (/^[\w-]{1,160}$/u.test(id)) delete state.cursors[id]
     }
@@ -260,6 +261,7 @@ function reconcileCursors(cwd, state, saved) {
   // This flag and the rewound cursors travel in the same atomic runtime write,
   // before the first model call. A zero yield must never itself trigger replay.
   state.sessionReviewV3 = true
+  state.discoveryV1 = true
 }
 
 async function run(ctx, config, record, root, job, signal, progress, runtime) {
@@ -267,7 +269,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
   const policy = { evidence: record.evidence === true, connectors: record.connectors, revoked: record.revoked }
   const scope = policy.evidence ? digest(['observations-v1', record.evidenceRevision, policy]) : undefined
   const { state, commit, guard } = runtime
-  const summary = { at: job.at, automatic: job.automatic, calls: 0, added: 0, updated: 0, invalidated: 0, merged: 0, processed: 0, sessions: 0 }
+  const summary = { at: job.at, automatic: job.automatic, calls: 0, added: 0, updated: 0, invalidated: 0, merged: 0, processed: 0, sessions: 0, cluesAdded: 0, filtered: 0 }
   const failed = new Set(), processed = new Set()
   let limited = false, error = ''
   function finish(result, message) {
@@ -284,7 +286,13 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     const work = checkpoint(root, cwd)
     let saved = work.read()
     if (settings.model) reconcileCursors(cwd, state, saved)
-    const options = { ...policy, root, taskOnly: record.taskOnly === true, archives: false, refreshIds: new Set(state.refreshIds) }
+    const options = { ...policy, root, taskOnly: record.taskOnly === true,
+      archives: record.reviewArchives === true && policy.evidence && !record.taskOnly, refreshIds: new Set(state.refreshIds) }
+    if (settings.model && options.archives && !state.archiveDiscoveryV1) {
+      // Legacy archive offsets predate discovery and do not prove extraction.
+      for (const id of Object.keys(state.cursors)) if (id.startsWith('archive:')) delete state.cursors[id]
+      state.archiveDiscoveryV1 = true
+    }
     if (policy.evidence) {
       summary.invalidated = expireFacts(cwd, (verification, fact, sources) => {
         if (currentEvidence(cwd, verification, policy)) return true
@@ -309,7 +317,8 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     const batch = await abortable(collectSources(ctl, cwd, state.cursors, signal, options), signal)
     signal.throwIfAborted()
     const { total, running, unchanged, skipped, sources } = batch
-    Object.assign(summary, { total, running, unchanged, skipped })
+    Object.assign(summary, { total, running, unchanged, skipped, migrationRequired: batch.migrationRequired ?? 0,
+      empty: batch.empty ?? 0, archives: batch.archives ?? 0 })
     Object.assign(state, { lastScanAt: Date.now(), total, running, unchanged, skipped, failed: batch.failed, processed: 0, pending: sources.length })
     progress('本地核验完成', 0, sources.length)
     if (!settings.model) {
@@ -323,7 +332,8 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
       config.assertWritable?.()
       const current = config.get(cwd)
       if (!enabled(current) || !authorizedSource(cwd, source.id, options) ||
-          current.taskOnly !== record.taskOnly || current.evidence !== record.evidence ||
+          current.taskOnly !== record.taskOnly || current.evidence !== record.evidence || current.reviewArchives !== record.reviewArchives ||
+          (source.kind === 'archive' && !current.reviewArchives) ||
           current.evidenceRevision !== record.evidenceRevision || digest(settingsFor(current)) !== digest(settings) ||
           digest([current.connectors, current.revoked]) !== digest([record.connectors, record.revoked])) throw Error('复盘期间项目或授权已变化')
     }
@@ -347,7 +357,10 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     }
     async function processSource(source) {
       signal.throwIfAborted()
-      const resume = saved && saved.source === digest(source.id), analyze = source.rows.some(actionable)
+      const resume = saved && saved.source === digest(source.id)
+      // Evidence rechecks must not re-send an answer just because its connector was revoked.
+      const discover = !options.refreshIds.has(source.id)
+      const analyze = source.rows.some(row => actionable(row, discover))
       if (analyze) {
         const input = material(cwd, source, true, policy)
         const key = fingerprint(input, scope, settings, state)
@@ -355,6 +368,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
           await ask(source, input.payload, instruction, '提炼知识')
         if (limited) return
         const proposal = parseChanges(raw, input, decisions)
+        if (!discover) proposal.clues = []
         const check = verificationBatch(proposal.items, input.refs)
         if (check) {
           const response = await ask(source, check.payload, verifyInstruction, '独立核验')
@@ -362,7 +376,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
             // Do not advance the cursor or publish even a mixed batch until
             // verification can finish. Tomorrow resumes with fresh source rows.
             guard()
-            work.save(source.id, key, proposal.items, input)
+            work.save(source.id, key, proposal.items, input, proposal.clues)
             return
           }
           resolveChecks(response, check)
@@ -380,7 +394,17 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
           summary.invalidated += counts.conflicts
           if (counts.skipped < items.length) state.lastChangeAt = Date.now()
         }
-      }
+        if (proposal.clues.length || (items.length && state.clues?.length)) {
+          const known = new Set(listFacts(cwd).map(f => f.text))
+          state.clues = (state.clues ?? []).filter(c => !known.has(c.text))
+          for (const { category, text } of proposal.clues) {
+            if (known.has(text) || state.clues.some(c => c.text === text)) continue
+            state.clues.unshift({ category, text, archive: source.kind === 'archive' })
+            summary.cluesAdded++
+          }
+          state.clues.length = Math.min(100, state.clues.length)
+        }
+      } else summary.filtered++
       state.cursors[source.id] = source.cursor
       if (source.cursor.seq === source.cursor.cut && !source.cursor.offset && options.refreshIds.delete(source.id)) state.refreshIds = [...options.refreshIds]
       state.pending--; state.processed++; summary.processed++; processed.add(source.id)
@@ -399,9 +423,9 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     }
     if (state.failed) { error ||= '部分来源读取失败'; return finish('failed', error) }
     if (limited) return finish('limited', '已达每日额度，未完成部分下次继续')
-    if (!summary.calls && !summary.invalidated) return finish('unchanged', '无新增可核验内容，未调用模型')
+    if (!summary.calls && !summary.invalidated) return finish('unchanged', summary.filtered ? '新增分片不含可提取材料，未调用模型' : '无新增可核验内容，未调用模型')
     const changed = summary.added + summary.updated + summary.merged + summary.invalidated
-    return finish('completed', changed ? `新增 ${summary.added}，更新 ${summary.updated}，合并 ${summary.merged}，失效 ${summary.invalidated}` : '未发现新的可靠结论')
+    return finish('completed', changed || summary.cluesAdded ? `新增 ${summary.added}，更新 ${summary.updated}，合并 ${summary.merged}，失效 ${summary.invalidated}，待核验线索 ${summary.cluesAdded}` : '未发现新的可靠结论')
   } catch (e) {
     if (signal.aborted) finish('cancelled', '已取消，已完成的分片保留')
     else { state.failed = Math.max(1, state.failed || 0); finish('failed', '扫描或保存失败，已保留进度') }

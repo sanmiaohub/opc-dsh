@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync, readdirSync, symlinkSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, symlinkSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { setImmediate as tick } from 'node:timers/promises'
 import { createWorkbench } from '../index.js'
@@ -174,6 +174,51 @@ function inherited(f, patch = {}) {
   writeFileSync(path, JSON.stringify({ ...state, evidenceScope, cursors, calls: 1, ...patch }))
   return path
 }
+
+test('0.7.1 空库：23 个已读会话仅回补一次，1 个跳过；只接受可定位的线索，不自动召回', async t => {
+  const f = await setup(t)
+  await f.call('saveReviewSettings', settings)
+  const text = '足迹弹窗的额度按自然周刷新。'
+  f.append('chat', text, 2, f.cwd, true)
+  for (let i = 1; i < 23; i++) f.append(`chat${i}`, '普通问题')
+  inherited(f, { calls: 0, sessionReviewV3: true })
+  f.append('legacy', '旧会话').formatStatus = 'migration-required'
+  const clue = { text, category: 'business', ref: 'r1' }
+  f.model.reply = () => JSON.stringify({ changes: [], clues: [clue, clue, { ...clue, text: '模型捏造的业务结论' }, { ...clue, ref: 'r9' }] })
+  assert.equal((await f.review()).error, '')
+  const { facts, runtime: { lastRun, clues } } = await f.snap()
+  assert.deepEqual([lastRun.total, lastRun.filtered, lastRun.migrationRequired, lastRun.calls, lastRun.cluesAdded], [24,22,1,1,1])
+  assert.deepEqual(clues, [{ text, category: 'business' }]); assert.deepEqual(facts, [])
+  assert.doesNotMatch(await f.ask(await f.create('other'), 1), /自然周/)
+  await f.review()
+  assert.equal((await f.snap()).runtime.lastRun.unchanged, 23)
+  assert.equal(f.requests.length, 1)
+})
+
+test('归档必须显式授权，独立回补不重发会话，撤销后不再发送或显示归档线索', async t => {
+  const f = await setup(t)
+  await f.call('saveReviewSettings', settings)
+  const dir = join(f.cwd, '.workbench', 'analyses', 'private-folder')
+  mkdirSync(dir, { recursive: true })
+  const text = '订单金额采用分为存储单位。'
+  writeFileSync(join(dir, 'conclusion.md'), text + '\npassword: hidden')
+  f.append('old', '订单信息按门店隔离。', 2, f.cwd, true)
+  f.model.reply = () => []
+  await f.review(); assert.equal(f.requests.length, 1)
+  assert.equal((await f.snap()).reviewArchives, false)
+  await f.call('saveReviewSettings', { ...settings, reviewArchives: true, expectedArchives: false })
+  await assert.rejects(f.review({ expectedArchives: false }), /刷新/)
+  f.model.reply = () => JSON.stringify({ changes: [], clues: [{ ref: 'r1', category: 'data', text }] })
+  assert.equal((await f.review()).error, '')
+  const { runtime } = await f.snap()
+  assert.equal(runtime.lastRun.archives, 1); assert.equal(runtime.lastRun.unchanged, 1)
+  assert.equal(runtime.clues[0].text, text); assert.equal(f.requests.length, 2)
+  assert.doesNotMatch(JSON.stringify(f.requests), /private-folder|hidden|conclusion.md/)
+  await f.review(); assert.equal(f.requests.length, 2)
+  await f.call('saveReviewSettings', { ...settings, reviewArchives: false })
+  writeFileSync(join(dir, 'conclusion.md'), text + '汇总使用元。')
+  await f.review(); assert.deepEqual((await f.snap()).runtime.clues, []); assert.equal(f.requests.length, 2)
+})
 
 test('升级空库：18 个未变会话重扫一次，零产出不重复扣费，保留当天用量和排除记录', async t => {
   const f = await project(t)
@@ -367,6 +412,23 @@ test('混合分片中偏好原话不进入技术断点，恢复时重新从授�
   await f.call('saveReviewSettings', settings); await f.review()
   assert.deepEqual(f.requests.map(p => p.mode), ['extract','verify'])
   assert.deepEqual((await f.snap()).facts.map(fact => fact.text).sort(), [rule.text, preference].sort())
+})
+
+test('同批线索和事实跨日续验：断点不提前发布，恢复后分别保存', async t => {
+  const f = await project(t, 1)
+  const text = '弹窗额度按自然周刷新。'
+  const records = f.sessions.get('proofChat').records
+  records.find(r => r.event.type === 'assistant/message').event.data.message.content[0].text += text
+  f.model.reply = p => p.mode === 'verify' ? reply(p) : JSON.stringify({ changes: reply(p),
+    clues: [{ ref: p.rows.find(r => r.role === 'answer').ref, category: 'business', text }] })
+  await f.review(); assert.deepEqual((await f.snap()).runtime.clues, [])
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 86400000)
+  await f.review()
+  const { runtime, facts } = await f.snap()
+  assert.deepEqual(f.requests.map(p => p.mode), ['extract','verify'])
+  assert.equal(facts.length, 1); assert.equal(facts[0].text, rule.text)
+  assert.deepEqual(runtime.clues, [{ category: 'business', text }])
 })
 
 test('过期断点不再复用，重新提炼为空也不留下临时文件', async t => {
