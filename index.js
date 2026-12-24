@@ -19,14 +19,14 @@ import { scopedTools } from './src/task-tools.js'
 import { listTasks, linkSession, continueTask } from './src/tasks.js'
 import { checkSettings, models, settingsFor, validateSettings } from './src/reviews.js'
 import { migrationStatus, ensureKnowledge } from './src/migration.js'
-import { enabled, projectReviews, runtimeInfo, rebuildRevision, archiveKnowledge } from './src/project-reviews.js'
+import { enabled, projectReviews, runtimeInfo, rebuildRevision, archiveKnowledge, evidencePolicy } from './src/project-reviews.js'
 import { registerRecall, recallStats } from './src/recall.js'
-import { usableFact, listFacts } from './src/facts.js'
+import { listFacts } from './src/facts.js'
 
 export const name = 'opc-workbench'
 // Keep the source index and raw observations on the Host.
-function publicFact({ id, key, title, text, category, scope, status, createdAt, updatedAt, aliases, verification }) {
-  const result = { id, key, title, text, category, scope, status, createdAt, updatedAt, aliases }
+function publicFact({ id, key, title, text, category, scope, status, freshness, createdAt, updatedAt, aliases, verification }) {
+  const result = { id, key, title, text, category, scope, status, freshness, createdAt, updatedAt, aliases }
   if (verification) {
     const { at, basis, summary, proofs } = verification
     result.verification = { at, basis, summary, proofs: proofs.map(({ kind, label, scope, at }) => ({ kind, label, scope, at })) }
@@ -35,7 +35,7 @@ function publicFact({ id, key, title, text, category, scope, status, createdAt, 
 }
 
 function projectFacts(record) {
-  return listFacts(record.workspace).filter(f => usableFact(record.workspace, f, record)).map(publicFact)
+  return listFacts(record.workspace, evidencePolicy(record)).filter(f => ['current','stale'].includes(f.freshness)).map(publicFact)
 }
 
 export const inject = [
@@ -110,10 +110,7 @@ export function createWorkbench(ctx, root = defaultRoot) {
     const record = config.get(cwd)
     return !!cwd && !signal.aborted && enabled(record) &&
       (!agent || authorizedSource(cwd, agent.id, { root, taskOnly: record.taskOnly }))
-  }, cwd => {
-    const record = config.get(cwd)
-    return { evidence: record?.evidence === true, connectors: record?.connectors, revoked: record?.revoked }
-  })
+  }, cwd => evidencePolicy(config.get(cwd)))
   bind.refreshKnowledge = () => config.get()?.taskOnly ? refreshRecall() : undefined
   function requireProject(record) {
     if (!enabled(record)) throw Error('项目知识库尚未就绪')
@@ -396,6 +393,14 @@ export function createWorkbench(ctx, root = defaultRoot) {
       if (expand) await refreshRecall()
       return { ok: true, settings: review, message: '已保存复盘设置' }
     }),
+    backfill: args => mutation(record => {
+      sync.idle(requireProject(record))
+      if (args?.confirm !== true || !args.expectedSettings) throw Error('请确认历史回补范围及模型额度')
+      checkSettings(record, args)
+      return projects.start(record, { backfill: true })
+    }),
+    confirmClue: args => mutation(record => projects.decide(record, args?.id, 'confirm')),
+    ignoreClue: args => mutation(record => projects.decide(record, args?.id, 'ignore')),
     reviewNow: args => mutation(record => {
       sync.idle(record.workspace)
       checkSettings(record, args)

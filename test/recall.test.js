@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, symlinkSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { applyFacts, listFacts } from '../src/facts.js'
+import { applyFacts, confirmFact, listFacts } from '../src/facts.js'
 import { verificationBatch, resolveChecks } from '../src/verification.js'
 import { registerRecall, recallStats } from '../src/recall.js'
 import { temporary } from './temp.js'
@@ -98,7 +98,7 @@ test('动态召回：预组装、同轮 admission 刷新、后续 step 去重、
   assert.equal(recallStats(cwd).automatic, 2)
   writeFileSync(join(cwd, 'rule0.js'), 'const weeklyLimit = 3;')
   assert.equal(render(), '')
-  assert.doesNotMatch(await step(input, 4), /每周一次/)
+  assert.match(await step(input, 4), /stale.*重新核实.*每周一次/)
   await assert.rejects(events['agent/pre-step']({ agent, signal }, async () => { throw Error('other middleware') }), /other middleware/)
 })
 
@@ -172,14 +172,13 @@ test('证据变化或授权撤销立即影响摘要、详情、关联、反馈�
   writeFileSync(join(cwd, 'rule1.js'), 'const weeklyLimit = 3;')
   assert.equal(render(), '')
   assert.equal(await step([], 1, 2), '')
-  assert.deepEqual((await tool('modules')).categories, { business: 1 })
-  assert.deepEqual((await tool('related', { id })).matches, [])
-  assert.deepEqual((await tool('search', { query: '足迹' })).matches.map(f => f.id), [id])
-  for (const action of ['get', 'related']) await assert.rejects(tool(action, { id: other.id }), /不可用/)
-  await assert.rejects(tool('feedback', { id: other.id, rating: 'useful' }), /不可用/)
+  assert.equal((await tool('modules')).stale, 1)
+  assert.equal((await tool('related', { id })).matches[0].freshness, 'stale')
+  assert.deepEqual((await tool('search', { query: '足迹' })).matches.map(f => f.id), [id, other.id])
+  assert.match((await tool('get', { id: other.id })).fact.warning, /重新核实/)
   const text = await step([message('足迹')], 2)
   assert.match(text, /每周一次/)
-  assert.doesNotMatch(text, /每周两次|architecture/)
+  assert.match(text, /stale.*重新核实.*每周两次/)
   const inFlight = tool('get', { id })
   settings.policy.evidence = false
   await assert.rejects(inFlight, /不可用/)
@@ -187,6 +186,23 @@ test('证据变化或授权撤销立即影响摘要、详情、关联、反馈�
   assert.equal(await step([message('足迹')], 3), '')
   assert.deepEqual((await tool('search', { query: '足迹' })).matches, [])
   await assert.rejects(tool('get', { id }), /不可用/)
+  for (const action of ['get', 'related']) await assert.rejects(tool(action, { id: other.id }), /不可用/)
+  await assert.rejects(tool('feedback', { id: other.id, rating: 'useful' }), /不可用/)
+})
+
+test('人工确认明确标记来源与边界，长 API 路径和短数字不被召回层误杀', async t => {
+  const { cwd, step, tool, settings } = fixture(t, true, [])
+  const path = '/platform/admin/footprint/reminders/configuration'
+  const clue = { status: 'pending', id: '02e9ea2a-cd59-4d60-96b7-ed841c069cb9', category: 'architecture',
+    title: '足迹服务', text: `足迹服务归属模块 ${path}，模块编号 123456789。` }
+  for (const category of ['api','data','preference']) assert.throws(() => confirmFact(cwd, { ...clue, category }))
+  assert.equal(confirmFact(cwd, clue).added, 1)
+  settings.policy.evidence = false
+  const [f] = (await tool('search', { query: path })).matches
+  assert.equal(f.basis, 'confirmed')
+  assert.match(f.basisLabel, /人工确认.*未绑定实时代码/)
+  assert.match(await step([message(path)]), /未绑定实时代码.*123456789/)
+  assert.doesNotMatch(JSON.stringify(f), /02e9ea2a/)
 })
 
 test('无权读取代码时仍可使用已有长期偏好，但绝不回退到旧目录的候选或历史正文', async t => {

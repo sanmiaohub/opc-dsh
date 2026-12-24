@@ -263,6 +263,22 @@ function decisions(raw) {
 }
 
 export const blockedDecisions = cwd => decisions(read(cwd, `${current}/decisions.json`))
+// The optional queue is created only after migration, never in a staged upgrade.
+export function clueFile(cwd) {
+  const path = `${current}/clues.json`, before = read(cwd, path)
+  return { before, commit: after => replace(cwd, path, before, after) }
+}
+
+export function ignoreClaim(cwd, text) {
+  const path = `${current}/decisions.json`, before = read(cwd, path), blocked = decisions(before)
+  const textHash = decisionFingerprint(text)
+  if (blocked.some(d => d.textHash === textHash)) return
+  blocked.push({ textHash, titleHash: null, evidenceHashes: [] })
+  const after = json({ schemaVersion: formats.knowledge, blocked, checksum: sha(json(blocked)) })
+  if (Buffer.byteLength(after) > maxBytes) conflict(path)
+  replace(cwd, path, before, after)
+}
+
 export const legacyBudget = cwd => budget(read(cwd, `${current}/runtime.json`), formats.knowledge)
 
 // V2 could only operate with a V1 manifest. Consume it exactly once. Do not
@@ -365,7 +381,7 @@ function validate(cwd, dir, hashes, record) {
     const raw = read(cwd, `${dir}/${name}`)
     if (!raw || sha(raw) !== hashes[name]) conflict(dir)
     if (name === 'facts.json') {
-      if (parse(raw)?.schemaVersion !== formats.knowledge) conflict(dir)
+      if (![3, 4].includes(parse(raw)?.schemaVersion)) conflict(dir)
       migrateFacts(raw, cwd, record)
     } else if (name === 'decisions.json') decisions(raw)
     else if (name === 'runtime.json') {

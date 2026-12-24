@@ -4,7 +4,11 @@ import { createHash } from 'node:crypto'
 import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { temporary } from './temp.js'
-import { currentCode, proofCurrent } from '../src/observations.js'
+import { currentCode as readCode, proofCurrent as check } from '../src/observations.js'
+
+const repos = [{ dir: 'repo' }, { dir: 'linked' }]
+const proofCurrent = (cwd, item) => check(cwd, item, {}, repos)
+const currentCode = (cwd, item) => readCode(cwd, item, repos)
 
 const raw = 'if (total > 2) return "private example";'
 function proof(path = 'repo/app.js', line = 1) {
@@ -20,6 +24,8 @@ function fixture() {
 
 test('证据实时重验：仅掩码后的代码进入验证，字面量漂移也立即失效，不跨工作区或缓存旧内容', () => {
   const { cwd, file } = fixture(), item = proof()
+  assert.equal(check(cwd, item), false)
+  assert.equal(check(cwd, item, {}, [{ dir: 'other' }]), false)
   assert.equal(proofCurrent(cwd, item), true)
   assert.equal(currentCode(cwd, item), 'if (total > 2) return …;')
   writeFileSync(file, raw.replace('private example', 'changed'))
@@ -36,7 +42,7 @@ test('即使摘要匹配，也拒绝非法路径、注释内代码、伪造行�
   const item = proof()
   for (const bad of [proof('repo/../repo/app.js'), proof('repo/app.js', 999), { ...item, label: 'other.js:1' },
     { ...item, scope: 'prod' }, { ...item, end: 10 }, { ...item, hash: '' }]) assert.equal(proofCurrent(cwd, bad), false)
-  for (const path of ['repo/.git/app.js', 'repo/config.js', 'repo/app.txt']) {
+  for (const path of ['repo/.git/app.js', 'repo/credentials.js', 'repo/app.txt']) {
     mkdirSync(join(cwd, path, '..'), { recursive: true })
     writeFileSync(join(cwd, path), raw)
     assert.equal(proofCurrent(cwd, proof(path)), false)

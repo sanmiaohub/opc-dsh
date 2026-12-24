@@ -7,9 +7,16 @@ import { dueDay } from './jobs.js'
 import { formats, workspaceFormat } from './schema.js'
 import { blockedDecisions, migrationStatus } from './migration.js'
 import { authorizedSource, collectSources, sourceUnchanged } from './sources.js'
-import { applyFacts, listFacts, expireFacts } from './facts.js'
+import { applyFacts, listFacts, expireFacts, provenSessions } from './facts.js'
 import { digest, instruction, material, parseChanges } from './extract.js'
-import { currentEvidence, preferenceText, recent, verificationBatch, verifyInstruction, resolveChecks } from './verification.js'
+import { currentEvidence, evidenceFreshness, preferenceText, recent, verificationBatch, verifyInstruction, resolveChecks } from './verification.js'
+import { listClues, syncClues, decideClue } from './clues.js'
+
+const collectorVersion = 2
+export function evidencePolicy(record) {
+  return { evidence: record?.evidence === true, connectors: record?.connectors, revoked: record?.revoked,
+    repos: record?.repos ?? [], archives: record?.reviewArchives === true && record.evidence === true && !record.taskOnly }
+}
 
 const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0,10)
 const int = v => Number.isSafeInteger(v) && v >= 0
@@ -70,6 +77,8 @@ function load(cwd) {
   if (state?.version !== formats.knowledge || !/^\d{4}-\d\d-\d\d$/u.test(state.day) || ![state.calls,state.inputTokens,state.outputTokens].every(int) ||
       !state.cursors || typeof state.cursors !== 'object' || Array.isArray(state.cursors) || !Array.isArray(state.runs) ||
       (state.refreshIds !== undefined && !Array.isArray(state.refreshIds)) ||
+      (state.collectorVersion !== undefined && (!int(state.collectorVersion) || state.collectorVersion > collectorVersion)) ||
+      (state.backfillIds !== undefined && !Array.isArray(state.backfillIds)) ||
       (state.clues !== undefined && (!Array.isArray(state.clues) || state.clues.some(c => typeof c?.text !== 'string' || typeof c.category !== 'string')))) corrupt()
   state.cursors = Object.assign(Object.create(null), state.cursors)
   rollDay(state)
@@ -90,7 +99,9 @@ function load(cwd) {
 export function runtimeInfo(record) {
   const { state } = load(record.workspace)
   const out = { limit: settingsFor(record).limit, runs: state.runs, lastRun: state.lastRun, lastAutoDay: state.lastAutoDay }
-  out.clues = (state.clues ?? []).filter(c => !c.archive || record.reviewArchives === true).map(({ category, text }) => ({ category, text }))
+  out.clues = listClues(record, state.clues)
+  out.collectorVersion = state.collectorVersion ?? 1
+  out.backfillAvailable = !!record.evidence && !!settingsFor(record).model && backfillIds(record.workspace, state).length > 0
   if (typeof state.lastBackup === 'string' && /^rebuild-\d+-[a-f0-9-]{36}$/u.test(state.lastBackup)) {
     out.lastBackup = `.workbench/backups/${state.lastBackup}/knowledge`
   }
@@ -146,7 +157,7 @@ function checkpoint(root, cwd) {
 
 export function rebuildRevision(record) {
   const cwd = record.workspace, root = join(cwd, '.workbench')
-  const stamp = ['schema.json', 'knowledge/facts.json', 'knowledge/runtime.json', 'knowledge/decisions.json'].map(name => {
+  const stamp = ['schema.json', 'knowledge/facts.json', 'knowledge/runtime.json', 'knowledge/decisions.json', 'knowledge/clues.json'].map(name => {
     const s = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false })
     return s && `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}`
   })
@@ -158,7 +169,7 @@ function checkStore(dir) {
   if (realpathSync(dir) !== dir || !stat(dir).isDirectory()) throw Error('知识目录已变化')
   for (const name of readdirSync(dir)) {
     const s = stat(join(dir, name))
-    if (!['facts.json', 'runtime.json', 'usage.json', 'decisions.json'].includes(name) || !s?.isFile() || s.nlink !== 1) {
+    if (!['facts.json', 'runtime.json', 'usage.json', 'decisions.json', 'clues.json'].includes(name) || !s?.isFile() || s.nlink !== 1) {
       throw Error('知识目录存在未知文件或链接，未清空')
     }
   }
@@ -247,29 +258,27 @@ function actionable(row, discover) {
     (row.role === 'observation' && ['schema','code'].includes(row.proof?.kind) && recent(row.proof, Date.now()))
 }
 
-// Neither V2 offsets nor 0.7.1's sessionReviewV3 prove a model saw the answers.
-// Only rewind untouched empty stores, once, without resetting daily spend.
-function reconcileCursors(cwd, state, saved) {
-  if (state.discoveryV1) return
-  if (!saved && !state.lastBackup && !state.lastModelAt && !state.lastChangeAt && !state.runs.length &&
-      Object.keys(state.cursors).length && !listFacts(cwd).length) {
-    // Archives have a separate opt-in and migration marker.
-    for (const id of Object.keys(state.cursors)) {
-      if (/^[\w-]{1,160}$/u.test(id)) delete state.cursors[id]
-    }
-  }
-  // This flag and the rewound cursors travel in the same atomic runtime write,
-  // before the first model call. A zero yield must never itself trigger replay.
-  state.sessionReviewV3 = true
-  state.discoveryV1 = true
+// Freeze the eligible set on upgrade. A later ordinary scan must neither
+// replay those sessions nor silently consume the user's opportunity to do so.
+function backfillIds(cwd, state) {
+  const ids = state.collectorVersion === collectorVersion ? state.backfillIds ?? [] : Object.keys(state.cursors)
+  if (!ids.length) return []
+  const proven = provenSessions(cwd)
+  return ids.filter(id => typeof id === 'string' && /^[\w-]{1,160}$/u.test(id) && Object.hasOwn(state.cursors, id) && !proven.has(id))
 }
 
 async function run(ctx, config, record, root, job, signal, progress, runtime) {
   const cwd = record.workspace, ctl = ctx.sessionController, settings = settingsFor(record)
-  const policy = { evidence: record.evidence === true, connectors: record.connectors, revoked: record.revoked }
-  const scope = policy.evidence ? digest(['observations-v1', record.evidenceRevision, policy]) : undefined
+  const policy = evidencePolicy(record)
+  const { evidence, connectors, revoked } = policy
+  const scope = evidence ? digest(['observations-v1', record.evidenceRevision, { evidence, connectors, revoked }]) : undefined
   const { state, commit, guard } = runtime
   const summary = { at: job.at, automatic: job.automatic, calls: 0, added: 0, updated: 0, invalidated: 0, merged: 0, processed: 0, sessions: 0, cluesAdded: 0, filtered: 0 }
+  const diagnostics = summary.diagnostics = { codeCalls: 0, codeKept: 0, codeBlockedPath: 0, codeBlockedRule: 0,
+    codeBlockedProjection: 0, schemaCalls: 0, schemaKept: 0, schemaParseFailed: 0, chunksWithEvidence: 0,
+    codeBlockedSuffix: 0, codeLimited: 0, schemaLimited: 0, schemaExpired: 0, schemaUnavailable: 0,
+    factsSkippedAtApply: 0, extractionCalls: 0, verificationCalls: 0, parseFailed: 0,
+    rejected: 0, inputTokens: 0, outputTokens: 0 }
   const failed = new Set(), processed = new Set()
   let limited = false, error = ''
   function finish(result, message) {
@@ -285,9 +294,25 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     config.assertWritable?.()
     const work = checkpoint(root, cwd)
     let saved = work.read()
-    if (settings.model) reconcileCursors(cwd, state, saved)
-    const options = { ...policy, root, taskOnly: record.taskOnly === true,
-      archives: record.reviewArchives === true && policy.evidence && !record.taskOnly, refreshIds: new Set(state.refreshIds) }
+    const options = { ...policy, diagnostics, root, taskOnly: record.taskOnly === true, refreshIds: new Set(state.refreshIds) }
+    if (state.clues?.length) {
+      syncClues(record, state.clues, [], null, null, new Set(listFacts(cwd).map(f => f.text)))
+      delete state.clues
+      commit()
+    }
+    if (state.collectorVersion !== collectorVersion) {
+      state.backfillIds = backfillIds(cwd, state)
+      state.collectorVersion = collectorVersion
+    }
+    if (job.backfill) {
+      if (saved) throw Error('复盘进度尚未完成，请先继续普通复盘')
+      const ids = backfillIds(cwd, state)
+      if (!ids.length) throw Error('复盘进度已变化，请刷新后重试')
+      for (const id of ids) delete state.cursors[id]
+      state.backfillIds = []
+      summary.backfill = ids.length
+      commit()
+    }
     if (settings.model && options.archives && !state.archiveDiscoveryV1) {
       // Legacy archive offsets predate discovery and do not prove extraction.
       for (const id of Object.keys(state.cursors)) if (id.startsWith('archive:')) delete state.cursors[id]
@@ -295,13 +320,16 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
     }
     if (policy.evidence) {
       summary.invalidated = expireFacts(cwd, (verification, fact, sources) => {
-        if (currentEvidence(cwd, verification, policy)) return true
+        const freshness = evidenceFreshness(cwd, verification, policy)
+        if (freshness === 'current' || (freshness === 'stale' && fact.freshness === 'stale')) return true
         for (const source of sources) {
+          // Archive proofs bind the entire document, including appends.
+          if (verification.basis === 'archive' && source.id.startsWith('archive:')) delete state.cursors[source.id]
           if (!/^[\w-]{1,160}$/u.test(source.id)) continue
           delete state.cursors[source.id]
           options.refreshIds.add(source.id)
         }
-        return false
+        return freshness === 'stale' ? 'stale' : false
       })
       if (summary.invalidated) {
         state.refreshIds = [...options.refreshIds]
@@ -310,13 +338,17 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
       }
     }
     if (state.evidenceScope !== scope) {
-      if (scope) state.cursors = Object.create(null)
+      // Only an explicit expansion from task-only consent requires replay.
+      // Connector changes invalidate the affected proofs above, not all chats.
+      if (scope && state.taskOnlyScan && !options.taskOnly) state.cursors = Object.create(null)
       state.evidenceScope = scope
       work.clear(); saved = undefined
     }
+    state.taskOnlyScan = options.taskOnly
     const batch = await abortable(collectSources(ctl, cwd, state.cursors, signal, options), signal)
     signal.throwIfAborted()
     const { total, running, unchanged, skipped, sources } = batch
+    diagnostics.chunksScanned = sources.length
     Object.assign(summary, { total, running, unchanged, skipped, migrationRequired: batch.migrationRequired ?? 0,
       empty: batch.empty ?? 0, archives: batch.archives ?? 0 })
     Object.assign(state, { lastScanAt: Date.now(), total, running, unchanged, skipped, failed: batch.failed, processed: 0, pending: sources.length })
@@ -335,7 +367,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
           current.taskOnly !== record.taskOnly || current.evidence !== record.evidence || current.reviewArchives !== record.reviewArchives ||
           (source.kind === 'archive' && !current.reviewArchives) ||
           current.evidenceRevision !== record.evidenceRevision || digest(settingsFor(current)) !== digest(settings) ||
-          digest([current.connectors, current.revoked]) !== digest([record.connectors, record.revoked])) throw Error('复盘期间项目或授权已变化')
+          digest([current.connectors, current.revoked, current.repos]) !== digest([record.connectors, record.revoked, record.repos])) throw Error('复盘期间项目或授权已变化')
     }
     async function ask(source, payload, prompt, label) {
       if (!await abortable(sourceUnchanged(ctl, cwd, source, signal), signal)) throw Error('复盘期间来源已变化')
@@ -346,6 +378,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
       if (!llm?.stream) throw Error('DSH 复盘模型不可用')
       const usage = { inputTokens: 0, outputTokens: 0 }
       state.calls++; summary.calls++; state.lastModelAt = Date.now(); state.lastSource = source.id
+      diagnostics[prompt === verifyInstruction ? 'verificationCalls' : 'extractionCalls']++
       commit() // Failed or cancelled requests consume the shared daily quota too.
       progress(label, state.processed, sources.length)
       try {
@@ -353,6 +386,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
         return await streamReview(llm, settings, payload, stop, usage, prompt)
       } finally {
         state.inputTokens += usage.inputTokens; state.outputTokens += usage.outputTokens
+        diagnostics.inputTokens += usage.inputTokens; diagnostics.outputTokens += usage.outputTokens
       }
     }
     async function processSource(source) {
@@ -382,6 +416,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
           resolveChecks(response, check)
         }
         const items = proposal.items.filter(i => i.verification)
+        diagnostics.rejected += proposal.rejected + proposal.items.length - items.length
         if (!await abortable(sourceUnchanged(ctl, cwd, source, signal), signal)) throw Error('复盘期间来源已变化')
         assertCurrent(source)
         guard()
@@ -392,17 +427,12 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
           const counts = applyFacts(cwd, items, { id: source.id, cursor: digest(source.cursor), updatedAt: source.updatedAt }, policy)
           for (const k of ['added','updated','merged','invalidated']) summary[k] += counts[k] ?? 0
           summary.invalidated += counts.conflicts
+          diagnostics.factsSkippedAtApply += counts.skipped
           if (counts.skipped < items.length) state.lastChangeAt = Date.now()
         }
-        if (proposal.clues.length || (items.length && state.clues?.length)) {
+        if (proposal.clues.length || items.length) {
           const known = new Set(listFacts(cwd).map(f => f.text))
-          state.clues = (state.clues ?? []).filter(c => !known.has(c.text))
-          for (const { category, text } of proposal.clues) {
-            if (known.has(text) || state.clues.some(c => c.text === text)) continue
-            state.clues.unshift({ category, text, archive: source.kind === 'archive' })
-            summary.cluesAdded++
-          }
-          state.clues.length = Math.min(100, state.clues.length)
+          summary.cluesAdded += syncClues(record, [], proposal.clues, source, input, known)
         }
       } else summary.filtered++
       state.cursors[source.id] = source.cursor
@@ -417,6 +447,7 @@ async function run(ctx, config, record, root, job, signal, progress, runtime) {
       try { await processSource(source) } catch (e) {
         signal.throwIfAborted()
         failed.add(source.id); state.failed++
+        if (/^模型输出/u.test(e.message)) diagnostics.parseFailed++
         error = /^(?:模型输出|复盘模型|复盘期间|复盘进度|DSH 复盘|模型未正常|配置已被其他进程)/u.test(e.message) ? e.message : '读取、核验或保存失败，已保留进度'
       }
       if (limited || failed.size >= 3) break
@@ -446,7 +477,7 @@ export function projectReviews(ctx, config, lifetime, root) {
     if (job?.running) job.controller.abort()
     return status(cwd)
   }
-  function start(record, { day } = {}) {
+  function start(record, { day, backfill = false } = {}) {
     const cwd = record.workspace, { model, provider, limit } = settingsFor(record)
     if (status(cwd).running) throw Error('当前项目已有复盘正在执行')
     if (!enabled(record)) throw Error('知识库尚未就绪')
@@ -455,6 +486,7 @@ export function projectReviews(ctx, config, lifetime, root) {
     try {
       config.assertWritable?.()
       const runtime = load(cwd)
+      if (backfill && (day || !model || !record.evidence || !backfillIds(cwd, runtime.state).length)) throw Error('当前没有可回补的历史会话')
       if (day) {
         const already = runtime.state.lastAutoDay === day
         config.save({ lastDay: day }, cwd, false)
@@ -463,18 +495,18 @@ export function projectReviews(ctx, config, lifetime, root) {
         runtime.commit()
       }
       if (!!model !== !!provider || !int(limit) || !limit || limit > 300) throw Error('请先配置可用的项目复盘模型和额度')
-      const result = launch(record, !!day, runtime, release)
+      const result = launch(record, !!day, runtime, release, backfill)
       running = result.running
       return result
     } finally { if (!running) release() }
   }
-  function launch(record, automatic, runtime, release) {
+  function launch(record, automatic, runtime, release, backfill) {
     const cwd = record.workspace, { model, limit } = settingsFor(record)
     if (model && runtime.state.calls >= limit) {
       jobs.set(cwd, { at: Date.now(), stage: '已达每日额度', done: Promise.resolve({ limited: true, message: '已达每日额度' }) })
       return { ok: true, ...status(cwd) }
     }
-    const job = { running: true, automatic, at: Date.now(), calls: runtime.state.calls, stage: '扫描项目会话', controller: new AbortController() }
+    const job = { running: true, automatic, backfill, at: Date.now(), calls: runtime.state.calls, stage: '扫描项目会话', controller: new AbortController() }
     const stop = AbortSignal.any([lifetime, job.controller.signal])
     jobs.set(cwd, job)
     const progress = (stage, processed, total) => Object.assign(job, { stage, processed, total, calls: runtime.state.calls })
@@ -508,6 +540,19 @@ export function projectReviews(ctx, config, lifetime, root) {
       } catch (e) { ctx.logger?.warn?.(`项目复盘暂不可用：${e.message}`) }
     }
   }
-  return { tick, start, cancel, status, wait: cwd => jobs.get(cwd)?.done,
+  function decide(record, id, action) {
+    const cwd = record.workspace
+    if (!enabled(record) || status(cwd).running) throw Error('请等待复盘完成后再操作')
+    const release = lockProject(cwd)
+    try {
+      const { state, commit } = load(cwd)
+      const result = decideClue(record, id, action, state.clues)
+      delete state.clues
+      if (action === 'confirm') state.lastChangeAt = Date.now()
+      commit()
+      return result ?? { ok: true }
+    } finally { release() }
+  }
+  return { tick, start, cancel, status, decide, wait: cwd => jobs.get(cwd)?.done,
     drain: () => Promise.allSettled([...jobs.values()].map(j => j.done)) }
 }

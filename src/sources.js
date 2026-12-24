@@ -3,7 +3,7 @@ import { constants, openSync, closeSync, fstatSync, lstatSync, readFileSync, rea
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { scheduler } from 'node:timers/promises'
-import { sensitive } from './engine.js'
+import { redactLine } from './redact.js'
 import { observeTurn } from './observations.js'
 import { sessionBinding } from './sessions.js'
 
@@ -59,7 +59,7 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
       if (line % 256 === 0) await checkpoint()
       const newline = text.indexOf('\n', pos), end = newline < 0 ? text.length : newline
       const original = text.slice(text.lastIndexOf('\n', pos - 1) + 1, end)
-      if (sensitive.test(original) || /\bsession-[\w-]+|(?:cookie|credential|access[-_ ]?key)["'\s]*：/iu.test(original)) pos = end
+      if (!redactLine(original)) pos = end
       while (pos < end) {
         const from = pos
         pos = Math.min(end, pos + 900)
@@ -83,6 +83,7 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
         }
         size += value.length
         const row = { ref, role, text: value }
+        if (archive && pos === end && from === end - original.length) row.complete = true
         if (role === 'user' && !from && pos === text.length && value === text.trim()) row.complete = true
         block.rows.push(row)
         block.updatedAt = time
@@ -92,8 +93,8 @@ async function chunks(id, kind, entries, snapshot, checkpoint) {
       pos = end + 1
       line++
     }
-    // Never let the following turn borrow evidence. Reattach this answer's
-    // bounded evidence on each continuation, even after a budgeted restart.
+    // Keep each answer's bounded evidence pool isolated in the chunk, and
+    // reattach it on each continuation, even after a budgeted restart.
     if (attached) block = undefined
   }
   block = result.at(-1)
@@ -138,8 +139,8 @@ async function sessionChunks(controller, row, previous, signal, checkpoint, opti
   let beforeSeq = Infinity, aborted = false
   const observer = options.evidence === true ? observeTurn(row.cwd, id,
     { ...options, refresh: options.refresh === true || options.refreshIds?.has(id) }) : null
-  // History is paged backwards at a pinned durable cut. On a partial answer
-  // re-read only the same turn's tools before the cursor, not the old text.
+  // Page backwards at a pinned durable cut. Rebuild the three-turn evidence
+  // window across the cursor, but never emit previously committed text.
   pages: while (true) {
     for (let i = page.records.length - 1; i >= 0; i--) {
       const event = page.records[i]?.event, seq = event?.seq
@@ -151,12 +152,15 @@ async function sessionChunks(controller, row, previous, signal, checkpoint, opti
       if (event.type === 'session/end-seed' && event.data?.inherited === true) break pages
       if (event.type === 'turn/end') aborted = !!event.data?.reason?.kind && event.data.reason.kind !== 'completed'
       if (event.type === 'turn/start') aborted = false
-      if (aborted) continue
-      const item = !past && message(event)
+      if (aborted) {
+        if (event.type === 'turn/end') observer?.visit(event)
+        continue
+      }
+      const item = message(event)
       const entry = item && { ...item, seq, time: stamp(event.time) || listedAt,
         start: resume && seq === previous.seq ? previous.offset : 0 }
-      if (entry) entries.push(entry)
-      observer?.visit(event, entry)
+      if (entry && !past) entries.push(entry)
+      observer?.visit(event, entry, past)
       if (observer && event.type === 'tool/call') await checkpoint()
       if (resume && seq <= previous.seq && !observer?.active) break pages
     }
@@ -171,7 +175,7 @@ const stat = path => lstatSync(path, { throwIfNoEntry: false })
 const folderName = /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,159}$/u
 
 // Read only known documents exactly one directory below analyses/iterations, never repo checkouts.
-function document(cwd, id) {
+export function document(cwd, id) {
   const [, kind, folder, name] = /^archive:(iterations|analyses)\/([^/]+)\/([^/]+)$/.exec(id) ?? []
   if (!folderName.test(folder) || !archives[kind]?.includes(name)) return
   const path = join(cwd, '.workbench', kind, folder, name), info = stat(path)
@@ -246,6 +250,10 @@ export async function collectSources(controller, cwd, cursors = {}, signal = new
     try {
       const previous = Object.hasOwn(cursors, row.sessionId) ? cursors[row.sessionId] : undefined
       const blocks = await sessionChunks(controller, row, previous, signal, checkpoint, options)
+      if (options.diagnostics) {
+        const count = blocks.filter(b => b.rows.some(r => r.role === 'observation')).length
+        options.diagnostics.chunksWithEvidence = (options.diagnostics.chunksWithEvidence ?? 0) + count
+      }
       if (!blocks.length) previous ? result.unchanged++ : skipEmpty(result)
       for (const block of blocks) result.sources.push(block)
     } catch { signal.throwIfAborted(); result.failed++ }

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { approved, blocked as wasBlocked, currentEvidence, legacyGrounded, preferenceText, safeFactText as line, supportedScope } from './verification.js'
+import { approved, archiveName, blocked as wasBlocked, decisionFingerprint, evidenceFreshness, legacyGrounded, preferenceText, reusable, safeFactText as line, supportedScope } from './verification.js'
+import { sanitizePath } from './redact.js'
 export { safeFactText } from './verification.js'
 
 const categories = new Set(['business', 'architecture', 'api', 'data', 'troubleshooting', 'delivery', 'preference'])
+const contextual = new Set(['business', 'architecture', 'troubleshooting', 'delivery'])
 const MAX_BYTES = 32 * 1024 * 1024
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const fold = s => s.normalize('NFKC').toLowerCase().trim()
@@ -20,9 +22,16 @@ const sourceOK = s => s && coord(s.id) && (number(s.cursor) || coord(s.cursor)) 
 const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/u.test(s)
 const evidenceOK = rows => Array.isArray(rows) && rows.length && rows.length <= 32 && rows.every(coord)
 function linked(verification, source, evidence) {
-  if (!sourceOK(source) || !evidenceOK(evidence) || !/^[\w-]{1,160}$/u.test(source.id)) return false
+  if (!sourceOK(source) || !evidenceOK(evidence)) return false
   const refs = evidence.filter(ref => ref.startsWith(source.id + '#')).map(ref => ref.slice(source.id.length + 1))
-  if (refs.length !== evidence.length || !refs.every(r => /^(?:user|answer|observation):seq-\d+(?::\d+)?$/u.test(r))) return false
+  if (refs.length !== evidence.length) return false
+  if (verification.basis === 'archive') {
+    const [p] = verification.proofs
+    return p.id === source.id && p.at === source.updatedAt && refs.every(r => /^L[1-9]\d*:\d+$/u.test(r))
+  }
+  if (!/^[\w-]{1,160}$/u.test(source.id)) return false
+  if (verification.basis === 'confirmed') return source.id.startsWith('clue-') && refs.length === 1 && refs[0] === 'confirmed'
+  if (!refs.every(r => /^(?:user|answer|observation):seq-\d+(?::\d+)?$/u.test(r))) return false
   return verification.basis === 'user' ? refs.some(r => /^user:seq-\d+$/u.test(r)) :
     refs.some(r => /^answer:seq-\d+(?::\d+)?$/u.test(r)) &&
     new Set(refs.filter(r => /^observation:seq-\d+$/u.test(r))).size >= verification.proofs.length
@@ -32,13 +41,19 @@ function linked(verification, source, evidence) {
 function proof(value) {
   if (!value || !number(value.at) || !value.at) return null
   const { kind, scope, at, path, line: start, end, hash, slot, connectorHash } = value
+  if (kind === 'code') {
+    const label = value.label
+    if (scope !== 'workspace' || !sanitizePath(path) || label !== `${path}:${start}` || !number(start) || !start ||
+        !number(end) || end < start || end - start >= 16 || end > 1000000 || !digest(hash)) return null
+    return { kind, label, scope, at, path, line: start, end, hash }
+  }
   const label = line(value.label, 160)
   if (!label) return null
-  if (kind === 'code') {
-    if (scope !== 'workspace' || !line(path, 140) || /[\s\\:]/u.test(path) || label !== `${path}:${start}` ||
-        path.split('/').some(s => !s || s === '.' || s === '..') || !number(start) || !start ||
-        !number(end) || end < start || end - start >= 8 || end > 1000000 || !digest(hash)) return null
-    return { kind, label, scope, at, path, line: start, end, hash }
+  if (kind === 'archive') {
+    const { id } = value
+    if (scope !== 'archive' || !digest(hash) || !coord(id) || !archiveName.test(id) || id.includes('\\') ||
+        ['.', '..'].includes(id.split('/')[1]) || label !== id.split('/')[2]) return null
+    return { kind, label, scope, at, id, hash }
   }
   if (kind !== 'schema' || !['prod','test'].includes(scope) || slot !== `${scope}.db` || !digest(connectorHash)) return null
   return { kind, label, scope, at, slot, connectorHash }
@@ -48,12 +63,16 @@ function checkedVerification(item) {
   const value = item?.verification
   if (!value || !number(value.at) || !value.at || !Array.isArray(value.proofs) || value.proofs.length > 6) return null
   const { at, basis } = value, summary = line(value.summary, 300)
-  if (!summary || !['user','evidence'].includes(basis) || (basis === 'evidence') !== (value.proofs.length > 0)) return null
+  if (!summary || !['user','evidence','archive','confirmed'].includes(basis)) return null
   const proofs = Array.from(value.proofs, proof)
   if (!proofs.every(p => p && p.at <= at)) return null
   if (basis === 'user') {
-    if (item.category !== 'preference' || item.title !== '用户长期偏好' || !preferenceText(item.text) ||
+    if (proofs.length || item.category !== 'preference' || item.title !== '用户长期偏好' || !preferenceText(item.text) ||
         (item.scope && !item.text.includes(item.scope))) return null
+  } else if (basis === 'archive' || basis === 'confirmed') {
+    if (!contextual.has(item.category) || !reusable(item)) return null
+    if (basis === 'archive' ? item.scope !== '项目归档' || proofs.length !== 1 || proofs[0].kind !== 'archive'
+      : item.scope !== '人工确认' || proofs.length) return null
   } else if (item.category === 'preference' || !supportedScope(item, proofs)) return null
   return { at, basis, summary, proofs }
 }
@@ -71,9 +90,14 @@ function fields(item) {
 function confirmed(f) {
   return f?.status === 'active' && !f.userEdited && !f.alternative && !f.supersededBy && fields(f) && checkedVerification(f)
 }
-export function usableFact(cwd, fact, policy) {
+export function factFreshness(cwd, fact, policy) {
   const verification = confirmed(fact)
-  return !!verification && verification.at <= Date.now() && currentEvidence(cwd, verification, policy)
+  if (!verification) return 'unavailable'
+  const live = evidenceFreshness(cwd, verification, policy)
+  return live === 'current' && fact.freshness === 'stale' ? 'stale' : live
+}
+export function usableFact(cwd, fact, policy) {
+  return factFreshness(cwd, fact, policy) !== 'unavailable'
 }
 
 // Migration owns the directory. Listing an empty/uninitialized workspace never creates files.
@@ -103,7 +127,7 @@ function raw(cwd) {
   } finally { closeSync(fd) }
 }
 
-const empty = () => ({ schemaVersion: 3, facts: [], sources: [], retired: [] })
+const empty = () => ({ schemaVersion: 4, facts: [], sources: [], retired: [] })
 function encode(db) {
   const data = JSON.stringify({ ...db, checksum: hash(db) }) + '\n'
   if (Buffer.byteLength(data) > MAX_BYTES) throw Error('知识库已达到大小限制，未写入')
@@ -119,11 +143,16 @@ function decode(input, legacy = false) {
   delete db.checksum
   if (hash(db) !== checksum) invalid()
   if (legacy && db.schemaVersion === 2 && Array.isArray(db.history) && Object.keys(db).length === 4) return db
-  if (db.schemaVersion !== 3 || !Array.isArray(db.retired) || db.retired.some(t => !digest(t?.key) || !digest(t.text) ||
+  if (![3,4].includes(db.schemaVersion) || !Array.isArray(db.retired) || db.retired.some(t => !digest(t?.key) || !digest(t.text) ||
       !number(t.at) || !digest(t.proof)) || Object.keys(db).length !== 4) invalid()
   const ids = new Map()
   for (const f of db.facts) {
+    if (db.schemaVersion === 3) {
+      if (!['user','evidence'].includes(f?.verification?.basis)) invalid()
+      f.freshness = 'current'
+    }
     if (!confirmed(f) || !coord(f.id) || ids.has(f.id) || !number(f.updatedAt) || !number(f.createdAt) ||
+        !['current','stale'].includes(f.freshness) ||
         !number(f.version) || !f.version || f.sources !== undefined || !Array.isArray(f.aliases)) invalid()
     ids.set(f.id, f)
   }
@@ -134,6 +163,7 @@ function decode(input, legacy = false) {
     if (s.version === f.version && linked(f.verification, s, s.evidence)) linkedIds.add(f.id)
   }
   if (linkedIds.size !== ids.size) invalid()
+  db.schemaVersion = 4 // Lazy migration: read-only access never rewrites the store.
   return db
 }
 function load(cwd) {
@@ -156,8 +186,20 @@ function save(cwd, { before, db }) {
 
 // The maintenance pass needs all records, including newly stale ones. All user
 // and model-facing paths additionally check usableFact against live policy.
-export function listFacts(cwd) {
-  return load(cwd).db.facts.sort((a, b) => b.updatedAt - a.updatedAt)
+export function listFacts(cwd, policy) {
+  const rows = load(cwd).db.facts.sort((a, b) => b.updatedAt - a.updatedAt)
+  if (policy) for (const f of rows) f.freshness = factFreshness(cwd, f, policy)
+  return rows
+}
+
+// Backfill must not count user preferences, superseded proofs or archives as
+// successful evidence extraction for a session. Never expose this set to recall.
+export function provenSessions(cwd, policy) {
+  const { facts, sources } = load(cwd).db
+  const versions = new Map(facts.filter(f => f.verification.basis === 'evidence' && f.freshness === 'current' &&
+    (!policy || factFreshness(cwd, f, policy) === 'current')).map(f => [f.id, f.version]))
+  return new Set(sources.filter(s => versions.has(s.factId) && versions.get(s.factId) === s.version &&
+    /^[\w-]{1,160}$/u.test(s.id)).map(s => s.id))
 }
 
 function sourcesByFact(db) {
@@ -173,22 +215,26 @@ function sourcesByFact(db) {
 export function expireFacts(cwd, isCurrent, onlyId) {
   const state = load(cwd), { db } = state, origins = sourcesByFact(db)
   const removed = new Set()
+  let stale = 0
   for (const f of db.facts) {
-    if ((!onlyId || f.id === onlyId) && !isCurrent(f.verification, f, origins.get(f.id))) removed.add(f.id)
+    if (onlyId && f.id !== onlyId) continue
+    const freshness = isCurrent(f.verification, f, origins.get(f.id))
+    if (!freshness || freshness === 'unavailable') removed.add(f.id)
+    else if (freshness === 'stale' && f.freshness !== 'stale') { f.freshness = 'stale'; stale++ }
   }
-  if (removed.size) {
+  if (removed.size || stale) {
     db.facts = db.facts.filter(f => !removed.has(f.id))
     db.sources = db.sources.filter(s => !removed.has(s.factId))
     save(cwd, state)
   }
-  return removed.size
+  return removed.size + stale
 }
 
 // Only fingerprints survive a replacement or dispute. Re-running yesterday's
 // evidence cannot resurrect a discarded claim; genuinely new evidence can.
 function fingerprint(f, at) {
   const scope = [f.category, fold(f.scope)]
-  const proof = f.verification.proofs.map(p => p.kind === 'code' ? p.hash : [p.connectorHash, p.label, p.at])
+  const proof = f.verification.proofs.map(p => p.hash ?? [p.connectorHash, p.label, p.at])
   return { key: hash([...scope, f.key]), text: hash([...scope, fold(f.text)]), at, proof: hash(proof) }
 }
 function discard(db, f, at) {
@@ -205,19 +251,35 @@ function sourceRow(f, source, evidence, signature) {
   return { factId: f.id, version: f.version, id, cursor, updatedAt, evidence, signature }
 }
 
+// Only this host-side path can create a manual confirmation. A model-supplied
+// basis, a copied item or a normal batch never has its in-memory ticket.
+const confirmations = new WeakSet()
+export function confirmFact(cwd, clue) {
+  if (clue?.status !== 'pending' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(clue.id) ||
+      !contextual.has(clue.category) || !line(clue.text, 300) || !line(clue.title, 160)) throw Error('不能确认此线索')
+  const id = `clue-${clue.id}`, at = Date.now(), cursor = decisionFingerprint(clue.text)
+  const item = { op: 'add', category: clue.category, key: `clue.${cursor.slice(0, 10)}.${cursor.slice(10, 20)}`, scope: '人工确认',
+    title: clue.title, text: clue.text, status: 'active', evidence: [`${id}#confirmed`],
+    verification: { basis: 'confirmed', at, summary: '用户确认的项目线索，未绑定实时代码。', proofs: [] } }
+  confirmations.add(item)
+  return applyFacts(cwd, [item], { id, cursor, updatedAt: at })
+}
+
 function applyOne(cwd, db, item, source, policy, seen, latest) {
-  if (!approved(item) || !usableFact(cwd, item, policy) || !linked(item.verification, source, item.evidence)) return 'skipped'
+  if (!(confirmations.has(item) || approved(item)) || factFreshness(cwd, item, policy) !== 'current' ||
+      !linked(item.verification, source, item.evidence)) return 'skipped'
   const values = { ...fields(item), verification: checkedVerification(item), status: 'active' }
   const { targetId, op } = item, evidence = [...new Set(item.evidence)].sort()
   const { basis, proofs } = values.verification
   const signature = hash([source.id, source.cursor, { ...values, verification: { basis, proofs } }, op, evidence])
-  if (seen.has(signature)) return 'skipped'
+  values.freshness = 'current' // A later change in freshness must not affect the V3 replay signature.
   const incoming = fingerprint(values, source.updatedAt)
   if (db.retired.some(t => ((t.key === incoming.key || t.text === incoming.text) && t.at >= source.updatedAt) ||
       (t.text === incoming.text && t.proof === incoming.proof && basis !== 'user'))) return 'skipped'
   const scoped = db.facts.filter(f => same(f.scope, values.scope) && f.category === values.category)
   const keyed = scoped.find(f => f.key === values.key), exact = scoped.find(f => same(f.text, values.text))
   let fact = targetId ? scoped.find(f => f.id === targetId) : keyed ?? exact
+  if (seen.has(signature) && fact?.freshness !== 'stale') return 'skipped'
   if (targetId && (!fact || fact.version !== item.targetVersion || fact.text !== item.previous || fact !== keyed)) return 'skipped'
   if (!targetId && op !== 'add') return 'skipped'
   if (fact && (latest.get(fact.id) > source.updatedAt || fact.verification.at > values.verification.at)) return 'skipped'
@@ -231,8 +293,10 @@ function applyOne(cwd, db, item, source, policy, seen, latest) {
     // Never transplant a verification onto a paraphrase. A merge preserves the
     // original proof and version. Identical text may refresh the proof itself.
     fact.aliases = aliases(fact, values)
-    if (fact.text === values.text && fact.title === values.title && hash(fact.verification.proofs) !== hash(proofs)) {
+    if (fact.text === values.text && fact.title === values.title &&
+        (fact.freshness === 'stale' || hash(fact.verification.proofs) !== hash(proofs))) {
       fact.verification = values.verification
+      fact.freshness = 'current'
       fact.version++
       fact.updatedAt = now
     }
@@ -286,7 +350,7 @@ export function applyFacts(cwd, items, source, policy) {
 export function migrateFacts(input, cwd, policy) {
   const old = decode(input, true), db = empty(), origins = sourcesByFact(old)
   const replay = new Set(), blocked = []
-  if (old.schemaVersion === 3) return { raw: encode(old), replay: [], blocked }
+  if (old.schemaVersion === 4) return { raw: encode(old), replay: [], blocked }
   const retired = new Set(), ids = new Set(), created = new Map()
   for (const h of old.history) if (coord(h?.id) && number(h.updatedAt)) {
     created.set(h.id, Math.min(created.get(h.id) ?? Infinity, h.updatedAt))
@@ -304,7 +368,7 @@ export function migrateFacts(input, cwd, policy) {
     if (!coord(f?.id) || ['invalid','superseded'].includes(f.status) || !fields(f) || retired.has(fold(f.text))) continue
     const sources = (origins.get(f.id) ?? []).filter(s => sourceOK(s) && evidenceOK(s.evidence))
     if (wasBlocked(f, policy?.blocked ?? [], sources.flatMap(s => s.evidence))) continue
-    const verified = usableFact(cwd, f, policy) && legacyGrounded(cwd, f) ?
+    const verified = factFreshness(cwd, f, policy) === 'current' && legacyGrounded(cwd, f, policy?.repos) ?
       sources.filter(s => s.version === f.version && linked(f.verification, s, s.evidence)) : []
     if (!verified.length || !number(f.updatedAt) || !number(f.version) || !f.version) {
       for (const s of sources) if (/^[\w-]{1,160}$/u.test(s.id) && s.id !== 'legacy') replay.add(s.id)
@@ -324,7 +388,7 @@ export function migrateFacts(input, cwd, policy) {
     if (exact) { exact.aliases = aliases(exact, fields(f)); continue }
     const createdAt = Math.min(created.get(f.id) ?? Infinity, f.updatedAt)
     const fact = { ...fields(f), id: f.id, version: f.version, createdAt, updatedAt: f.updatedAt,
-      status: 'active', verification: checkedVerification(f) }
+      status: 'active', freshness: 'current', verification: checkedVerification(f) }
     db.facts.push(fact)
     for (const s of verified) db.sources.push(sourceRow(fact, s, s.evidence, digest(s.signature) ? s.signature : hash(s)))
   }
@@ -371,10 +435,12 @@ export function searchFacts(cwd, query, limit = 5, policy) {
   }
   const ranked = listFacts(cwd).map(f => ({ f, score: score(f) })).filter(r => r.score > 0)
     .sort((a, b) => b.score - a.score || b.f.updatedAt - a.f.updatedAt)
-  const result = []
+  const result = [], stale = [], max = Math.min(limit, 100)
   for (const { f } of ranked) {
-    if (usableFact(cwd, f, policy)) result.push(f)
-    if (result.length >= Math.min(limit, 100)) break
+    f.freshness = factFreshness(cwd, f, policy)
+    if (f.freshness === 'current') result.push(f)
+    else if (f.freshness === 'stale' && stale.length < max) stale.push(f)
+    if (result.length >= max) break
   }
-  return result
+  return result.concat(stale.slice(0, max - result.length))
 }

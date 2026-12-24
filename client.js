@@ -25,26 +25,37 @@ function opcClient(send) {
   function expiresAt(item) {
     let expiry = Infinity
     for (const p of item.verification?.proofs || []) {
-      if (p.kind !== 'code') expiry = Math.min(expiry, p.at + (p.kind === 'schema' ? 7 : 1) * dayMs)
+      if (p.kind !== 'code' && p.kind !== 'archive') expiry = Math.min(expiry, p.at + (p.kind === 'schema' ? 7 : 1) * dayMs)
     }
     return expiry
   }
   function currentFact(item, now = Date.now()) {
-    if (item.status !== 'active' || item.stale || item.userEdited) return false
+    if (item.status !== 'active' || item.stale || item.userEdited || item.freshness === 'unavailable') return false
     const v = item.verification
-    return Array.isArray(v?.proofs) && (v.basis === 'user' && item.category === 'preference' && !v.proofs.length ||
-      v.basis === 'evidence' && item.category !== 'preference' && v.proofs.length > 0 && expiresAt(item) > now)
+    if (!Array.isArray(v?.proofs)) return false
+    if (v.basis === 'user') return item.category === 'preference' && !v.proofs.length
+    if (v.basis === 'evidence') return item.category !== 'preference' && v.proofs.length > 0 &&
+      (item.freshness === 'stale' || item.freshness === 'current' || expiresAt(item) > now)
+    if (['api', 'data', 'preference'].includes(item.category)) return false
+    if (v.basis === 'confirmed') return !v.proofs.length
+    return v.basis === 'archive' && v.proofs.length > 0 && v.proofs.every(p => p.kind === 'archive')
   }
   function verificationInfo(item, t) {
     const v = item.verification
     if (!currentFact(item)) return null
-    const kinds = { code: t('代码','Code'), schema: t('表结构','Schema'), database: t('数据库','Database'), redis: 'Redis', log: t('日志','Log') }
+    const stale = item.freshness === 'stale' || expiresAt(item) <= Date.now()
+    const kinds = { code: t('代码','Code'), schema: t('表结构','Schema'), database: t('数据库','Database'), redis: 'Redis', log: t('日志','Log'), archive: t('项目归档','Project archive') }
     const scopes = { workspace: t('工作区','Workspace'), prod: t('生产环境','Production'), test: t('测试环境','Test') }
     const proofs = v.proofs.map(p => ({ label: [kinds[p.kind], scopes[p.scope], p.label].filter(Boolean).join(' · '), at: p.at,
-      freshness: p.kind === 'code' ? t('按当前代码内容核对','Checked against current code') :
+      freshness: p.kind === 'archive' ? t('归档记录','Archive record') :
+        p.kind === 'code' ? t('按代码内容核对','Checked against code') :
         p.kind === 'schema' ? t('表结构最长有效 7 天','Schema valid for up to 7 days') : t('统计最长有效 24 小时','Statistics valid for up to 24 hours') }))
-    const basis = v.basis === 'user' ? t('用户明确的长期偏好','Explicit long-term user preference') : t('已自动验证','Automatically verified')
-    return { basis, at: v.at, summary: v.summary, proofs }
+    const basis = { user: t('用户明确的长期偏好','Explicit long-term user preference'),
+      evidence: stale ? t('历史证据','Historical evidence') : t('已自动验证','Automatically verified'),
+      confirmed: t('用户确认 · 未绑定实时代码','User confirmed · Not tied to live code'),
+      archive: t('项目归档 · 未绑定实时代码','Project archive · Not tied to live code') }[v.basis]
+    const badge = stale ? `${t('待核对','Needs review')} · ${basis}` : basis
+    return { basis, badge, stale, at: v.at, summary: v.summary, proofs }
   }
   function filterFacts(facts, { category, query = '' } = {}, now = Date.now()) {
     const words = query.toLowerCase().trim().split(/\s+/u).filter(Boolean)
@@ -60,7 +71,8 @@ function opcClient(send) {
     const active = filterFacts(facts, {}, now)
     let recheck = Infinity, recent = 0
     for (const item of active) {
-      recheck = Math.min(recheck, expiresAt(item))
+      const expiry = expiresAt(item)
+      if (expiry > now) recheck = Math.min(recheck, expiry)
       if (item.createdAt > now - 7 * dayMs && item.createdAt <= now) {
         recent++
         recheck = Math.min(recheck, item.createdAt + 7 * dayMs)
@@ -87,12 +99,13 @@ function opcClient(send) {
     const expected = { expectedSettings: snap.evolution.settings }
     if (typeof snap.v2?.reviewArchives === 'boolean') expected.expectedArchives = snap.v2.reviewArchives
     if (method === 'reviewNow') return expected
+    if (method === 'backfill') return { ...expected, confirm: value?.confirm === true }
     if (method === 'setDaily') return { enabled: value, ...expected }
     return { ...value, ...expected, expectedDaily: snap.daily }
   }
   function historyNotice(t) {
-    return t('首次回补可能重新分析已授权的历史会话并计费，受每日调用上限限制。未核验的线索仅供查看，不参与知识召回。',
-      'Initial backfill may reprocess authorized chats and incur charges within the daily limit. Unverified leads are for review only and excluded from recall.')
+    return t('回补可能重新分析已授权的历史会话并计费，受每日调用上限限制。待核验线索不参与知识召回。',
+      'Backfill may reprocess authorized chats and incur charges within the daily limit. Unverified leads are excluded from recall.')
   }
   function archiveNotice(t) {
     return t('复盘会将筛选、脱敏后的分析结论和迭代归档片段发送给所选模型提供商，内容仍可能含敏感信息。首次回补归档可能计费。',
@@ -197,6 +210,26 @@ function opcClient(send) {
     const earlier = latest && latest.at === runs[0]?.at ? runs.slice(1) : runs
     return { latest, earlier }
   }
+  function diagnosticLines(d, t) {
+    if (!d) return []
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n : '—'
+    const line = (...pairs) => pairs.map(([name, n]) => `${name} ${count(n)}`).join(' · ')
+    return [
+      line([t('代码读取','Code calls'), d.codeCalls], [t('保留','Kept'), d.codeKept], [t('路径拦截','Blocked path'), d.codeBlockedPath],
+        [t('后缀拦截','Unsupported suffix'), d.codeBlockedSuffix], [t('规则拦截','Blocked by rule'), d.codeBlockedRule],
+        [t('投影拦截','Blocked at projection'), d.codeBlockedProjection], [t('重复或超限','Duplicate or capped'), d.codeLimited]),
+      line([t('表结构读取','Schema calls'), d.schemaCalls], [t('保留','Kept'), d.schemaKept], [t('解析失败','Parse failures'), d.schemaParseFailed],
+        [t('无结果或错误','Empty or error'), d.schemaUnavailable], [t('已过期','Expired'), d.schemaExpired], [t('重复或超限','Duplicate or capped'), d.schemaLimited]),
+      line([t('扫描分片','Chunks scanned'), d.chunksScanned], [t('含证据分片','Chunks with evidence'), d.chunksWithEvidence],
+        [t('模型格式错误','Malformed responses'), d.parseFailed], [t('未通过准入','Not admitted'), d.rejected], [t('写入时跳过的知识','Facts skipped at apply'), d.factsSkippedAtApply]),
+      line([t('提炼调用','Extraction calls'), d.extractionCalls], [t('验证调用','Verification calls'), d.verificationCalls],
+        [t('输入 Token','Input tokens'), d.inputTokens], [t('输出 Token','Output tokens'), d.outputTokens]),
+    ]
+  }
+  function pendingClues(clues) {
+    return clues.filter(c => !c.status || c.status === 'pending').sort((a, b) =>
+      (b.seenCount ?? 0) - (a.seenCount ?? 0) || (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0))
+  }
   function rebuildPlan(snap, t) {
     const { settings, job } = snap.evolution
     const { facts, runtime, rebuildRevision } = snap.v2
@@ -243,7 +276,7 @@ function opcClient(send) {
     return () => { ctrl.abort(); clock.clearTimeout(timer) }
   }
   return { call, repoArgs, latest, candidates, filterFacts, libraryView, relatedFacts, verificationInfo, modelNotice, historyNotice, archiveNotice,
-    settingsArgs, settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, scheduleWindow, syncSummary }
+    settingsArgs, settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, diagnosticLines, pendingClues, rebuildPlan, watchReview, watchSchedule, scheduleWindow, syncSummary }
 }
 
 if (typeof window !== 'undefined') window.__ModuleLoader__.load({
@@ -252,7 +285,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const React = require('react')
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = React
     const { call, repoArgs, latest, candidates, libraryView, relatedFacts, verificationInfo, modelNotice, historyNotice, archiveNotice, settingsArgs,
-      settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, rebuildPlan, watchReview, watchSchedule, syncSummary } = opcClient((path, init) => window.fetch(path, init))
+      settingsPlan, reviewArgs, nextReview, runSummary, manualResult, reviewStatusText, reviewResults, diagnosticLines, pendingClues, rebuildPlan, watchReview, watchSchedule, syncSummary } = opcClient((path, init) => window.fetch(path, init))
     const styles = `
 .opc-dsh {--fg:var(--dsw-alias-label-primary);--sub:var(--dsw-alias-label-secondary);--line:var(--dsw-alias-border-l1);--line2:var(--dsw-alias-border-l2);--bg:var(--dsw-alias-bg-base);--soft:var(--dsw-alias-bg-layer-1);--soft2:var(--dsw-alias-bg-layer-2);--brand:var(--dsw-alias-brand-primary);--good:var(--dsw-alias-state-success-primary);--warn:var(--dsw-alias-state-warn-primary);--idle:var(--dsw-alias-state-idle-primary);--error:var(--dsw-alias-state-error-primary);--tint:color-mix(in srgb,var(--brand) 8%,var(--bg));width:100%;height:100%;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font-size:14px;line-height:1.55;container-type:inline-size;overflow-wrap:anywhere;scroll-padding-top:22px}
 .opc-dsh * {box-sizing:border-box;min-width:0}
@@ -419,6 +452,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
 .opc-dsh .fact-tags b {font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
 .opc-dsh button.library-record {display:flex;text-align:start;align-items:stretch;justify-content:flex-start;gap:10px;padding:16px 18px;font-size:14px;font-weight:400;overflow-wrap:anywhere}
 .opc-dsh .library-record strong {font-size:16px;line-height:1.5}
+.opc-dsh .needs-review {color:var(--warn);font-weight:600}
 .opc-dsh .library-record .split:last-child {margin-top:auto;color:var(--sub);font-size:13px}
 .opc-dsh .fact-drawer {margin:0 0 0 auto;inset:0;width:min(540px,100%);height:100%;max-height:100%;max-width:100%;background:var(--bg);color:var(--fg);border:0;border-inline-start:1px solid var(--line);padding:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
 .opc-dsh .fact-drawer::backdrop {background:color-mix(in srgb,var(--fg) 18%,transparent)}
@@ -652,6 +686,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
     const stats = pairs => h('div', { className: 'stats' }, ...pairs.map(([label, value]) =>
       h('div', { key: label }, h('small', null, label), h('b', null, value ?? '—'))))
 
+    const verificationBadge = info => info && h('small', { className: info.stale ? 'needs-review' : '' }, info.badge)
     function FactDetails({ item, facts, t, selectFact }) {
       const dialog = useRef(null)
       const [copied, setCopied] = useState('')
@@ -677,6 +712,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           h('button', { type: 'button', onClick: close }, t('关闭','Close'))),
         h('div', { className: 'panel' },
           h('h2', { id: 'opc-fact-title' }, item.title),
+          verificationBadge(info),
           muted(`${item.scope || t('项目通用','Project-wide')} · ${t('更新于','Updated')} ${date(item.updatedAt)}`),
           h('p', { className: 'fact-text' }, item.text),
           row(h('button', { type: 'button', onClick: copy }, t('复制结论','Copy conclusion')), h('small', { role: 'status' }, copied)),
@@ -714,7 +750,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const search = t('搜索标题、正文、范围或依据','Search titles, text, scope or evidence')
       return h('section', { className: 'card panel' },
         split(title(t('项目知识库','Project knowledge')), btn(t('查看复盘','View reviews'), viewReviews, false, 'light')),
-        stats([[t('有效知识','Current entries'), active.length], [t('近 7 日新增','Added in 7 days'), recent],
+        stats([[t('知识总数','Total entries'), active.length], [t('近 7 日新增','Added in 7 days'), recent],
           [t('自动召回','Auto recalls'), usage.automatic], [t('主动检索','Searches'), usage.searches]]),
         usage.scope === 'memory' && muted(t('召回与检索次数仅统计本次运行。','Recall and search counts cover only this runtime.')),
         h('input', { type: 'search', value: query, 'aria-label': search, placeholder: search,
@@ -730,6 +766,7 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
         total > 0 && h('div', { className: 'grid' }, ...items.map(f => h('button', { type: 'button', key: f.id, className: 'card record library-record',
           'aria-haspopup': 'dialog', onClick: () => selectFact(f.id) },
           h('span', { className: 'split' }, h('span', { className: 'chip' }, labels(t, f.category)), h('time', null, date(f.updatedAt))),
+          verificationBadge(verificationInfo(f, t)),
           strong(f.title), h('span', { className: 'fact-preview' }, f.text),
           h('span', { className: 'split' }, f.scope || t('项目通用','Project-wide'), icon('right', 15))))),
         pages > 1 && h('div', { className: 'fact-pages' }, btn(t('上一页','Previous'), () => turn(current - 1), !current),
@@ -754,7 +791,23 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
       const { job = {}, settings } = snap.evolution
       const calls = job.running && Number.isInteger(job.calls) ? job.calls : snap.v2.runtime.calls
       const { latest, earlier } = reviewResults(snap.v2.runtime)
-      const { clues = [] } = snap.v2.runtime
+      const { clues = [], backfillAvailable } = snap.v2.runtime
+      const pending = pendingClues(clues)
+      const backfill = t('回补历史会话','Backfill past chats')
+      const disabled = blocked || job.running || snap.sync?.running
+      function requestBackfill() {
+        if (!window.confirm([ui.root, `${settings.provider} / ${settings.model} · ${t('今日已用','Used today')} ${calls}/${settings.limit}`, historyNotice(t),
+          t('确认回补已授权的历史会话？','Backfill authorized past chats?')].join('\n\n'))) return
+        run(backfill, 'backfill', reviewArgs(snap, 'backfill', { confirm: true }))
+      }
+      function decide(clue, confirm) {
+        const label = confirm ? t('确认入库','Confirm as knowledge') : t('忽略','Ignore')
+        const question = confirm ? t('确认这条结论可供后续召回？它不会绑定实时代码。','Allow future recall of this conclusion? It is not tied to live code.') :
+          t('忽略这条线索？','Ignore this lead?')
+        if (window.confirm([ui.root, clue.title, clue.text, question].filter(Boolean).join('\n\n'))) {
+          run(label, confirm ? 'confirmClue' : 'ignoreClue', { id: clue.id })
+        }
+      }
       const feedback = reviewStatusText(job, latest, t)
       const review = t('立即复盘','Review now')
       const limited = !!settings.model && calls >= settings.limit
@@ -771,6 +824,10 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
             btn(t('复盘设置','Review settings'), modelSettings, false, 'light')),
           settings.model && muted(historyNotice(t)),
           settings.model && snap.v2.reviewArchives && muted(archiveNotice(t)),
+          backfillAvailable && inset(split(strong(t('证据采集已升级，可按需回补历史会话。','Evidence collection improved. Backfill past chats if needed.')),
+            btn(backfill, requestBackfill, disabled || limited || !settings.model || !!draft)),
+            !settings.model && muted(t('请先保存复盘模型。','Save a review model first.')),
+            draft && muted(t('请先保存或放弃更改再回补。','Save or discard changes before backfilling.'))),
           draft && muted(t('有未保存的更改，复盘使用已保存的设置。','Reviews use saved settings, not unsaved changes.')),
           limited && !job.running && latest?.result !== 'limited' && muted(t('今日额度已用完，明天可继续。','Daily limit reached. Continue tomorrow.')),
           progress,
@@ -779,12 +836,30 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
           split(title(t('最近一次成果','Latest results')), row(pill(origin(latest, t)), strong(runSummary(latest, t)))),
           stats(changes(latest, t)),
           muted(t(`处理 ${latest.processed ?? '—'} 个分片 · 调用 ${latest.calls ?? '—'} 次`, `${latest.processed ?? '—'} chunks processed · ${latest.calls ?? '—'} calls`)),
+          latest.diagnostics && h('details', null, h('summary', null, t('复盘诊断','Review diagnostics')),
+            inset(...diagnosticLines(latest.diagnostics, t).map((line, i) => h('p', { key: i }, line)))),
           latest.result === 'failed' && !job.error && latest.message && h('p', { className: 'bad' }, latest.message)),
-        clues.length > 0 && h('details', { className: 'card panel' },
-          h('summary', null, t(`待核验线索（${clues.length}）`, `Unverified leads (${clues.length})`)),
+        pending.length > 0 && h('details', { className: 'card panel' },
+          h('summary', null, t(`待核验线索（${pending.length}）`, `Unverified leads (${pending.length})`)),
           muted(t('这些内容由模型提取，未经核验，不作为事实，也不会自动召回。','These model suggestions are not verified facts and are excluded from recall.')),
-          h('ul', { className: 'review-list review-clues' }, ...clues.map(({ category, text }, i) =>
-            h('li', { key: i }, pill(labels(t, category)), h('p', null, text))))),
+          h('ul', { className: 'review-list review-clues' }, ...pending.map((clue, i) => {
+            const { category, text, id, seenCount, sourceCount, sources = [] } = clue
+            const restricted = ['api', 'data', 'preference'].includes(category)
+            return h('li', { key: id || i },
+              split(strong(clue.title || labels(t, category)), muted(t(`出现 ${seenCount ?? '—'} 次 · ${sourceCount ?? '—'} 个来源`,
+                `Seen ${seenCount ?? '—'} times · ${sourceCount ?? '—'} sources`))),
+              pill(labels(t, category)), h('p', null, text),
+              clue.lastSeenAt && muted(t(`首次出现 ${date(clue.firstSeenAt)} · 最近出现 ${date(clue.lastSeenAt)}`,
+                `First seen ${date(clue.firstSeenAt)} · Last seen ${date(clue.lastSeenAt)}`)),
+              clue.repoHints?.length > 0 && muted(`${t('仓库','Repositories')}: ${clue.repoHints.join(' · ')}`),
+              clue.fileHints?.length > 0 && muted(`${t('文件','Files')}: ${clue.fileHints.join(' · ')}`),
+              clue.tableHints?.length > 0 && muted(`${t('表','Tables')}: ${clue.tableHints.join(' · ')}`),
+              sources.length > 0 && h('details', null, h('summary', null, t('查看来源','View sources')),
+                ...sources.map((s, j) => h('div', { key: j }, s.label, ' · ', date(s.at)))),
+              id && row(restricted ? muted(t('此分类需独立核验，不能手动确认。','This category requires independent verification.')) :
+                btn(t('确认入库','Confirm as knowledge'), () => decide(clue, true), disabled),
+              btn(t('忽略','Ignore'), () => decide(clue, false), disabled, 'light')))
+          }))),
         (!latest || earlier.length > 0) && h('section', { className: 'section' },
           h('div', { className: 'section-head' }, title(t('复盘历史','Review history'))), h(RunList, { t, runs: earlier })))
     }
@@ -1127,14 +1202,14 @@ if (typeof window !== 'undefined') window.__ModuleLoader__.load({
                     runtime: { calls: out.calls, runs: [], lastBackup: out.backup } } })
                 if (out.running) return
               } else if (after) after(out)
-              else if (method === 'reviewNow') {
+              else if (method === 'reviewNow' || method === 'backfill') {
                 if (out.running) {
                   manualReview.current = { at: out.at }
                   notify(t('复盘已启动，正在检查项目会话…','Review started. Checking project chats…'))
                 } else notify(t('今日额度已用完，未启动复盘。','Daily limit reached. Review not started.'))
               } else notify(out?.message || `${label} · ${t('完成', 'Done')}`)
               if (method === 'getAgentsMd' || method === 'getIndex') return
-              if ((method === 'reviewNow' || method === 'cancelReview') && out.running) {
+              if ((method === 'reviewNow' || method === 'backfill' || method === 'cancelReview') && out.running) {
                 setSnap(prev => ({ ...prev, evolution: { ...prev.evolution, job: out } }))
                 return
               }

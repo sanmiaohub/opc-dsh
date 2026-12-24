@@ -95,6 +95,11 @@ async function rebuildArgs(f) {
   return { confirm: true, expectedSettings: s.evolution.settings, expectedDaily: s.daily, revision: s.v2.rebuildRevision }
 }
 
+async function backfill(f) {
+  await f.call('backfill', await rebuildArgs(f))
+  return f.wait()
+}
+
 function observed(f, id = 'proofChat', external = false) {
   const time = Date.now() - 100
   f.append(id, '足迹弹窗的额度？', time)
@@ -147,11 +152,13 @@ test('自动初始化，未选模型只在本地核验；授权后提炼与核�
   await f.review(); assert.equal(f.requests.length, 2); assert.equal((await f.snap()).runtime.runs.length, 1)
   assert.equal((await f.snap()).runtime.lastRun.result, 'unchanged')
   writeFileSync(join(f.cwd, 'quota.js'), 'let weeklyLimit = 2;')
-  assert.doesNotMatch(await f.ask(ordinary, 2), /weeklyLimit/)
+  assert.equal((await f.snap()).facts[0].freshness, 'stale')
+  assert.match(await f.ask(ordinary, 2), /复核|核对|过期/)
   await f.review()
   assert.equal(f.requests.at(-1).observations[0].text, 'let weeklyLimit = 2;')
   const after = await f.snap()
   assert.equal(after.runtime.runs[0].invalidated, 1); assert.equal(after.facts[0].status, 'active')
+  assert.equal(after.facts[0].freshness, 'current')
   await assert.rejects(f.review({ factId: first.id }), /刷新/)
   for (const method of ['factAction','factHistory','migrateKnowledge','restoreKnowledge','setEvidence']) {
     await assert.rejects(f.call(method, {}), /未知操作/)
@@ -186,13 +193,20 @@ test('0.7.1 空库：23 个已读会话仅回补一次，1 个跳过；只接受
   const clue = { text, category: 'business', ref: 'r1' }
   f.model.reply = () => JSON.stringify({ changes: [], clues: [clue, clue, { ...clue, text: '模型捏造的业务结论' }, { ...clue, ref: 'r9' }] })
   assert.equal((await f.review()).error, '')
+  assert.equal(f.requests.length, 0)
+  assert.equal((await f.snap()).runtime.backfillAvailable, true)
+  await assert.rejects(f.call('backfill', {}), /确认/)
+  assert.equal((await backfill(f)).error, '')
   const { facts, runtime: { lastRun, clues } } = await f.snap()
   assert.deepEqual([lastRun.total, lastRun.filtered, lastRun.migrationRequired, lastRun.calls, lastRun.cluesAdded], [24,22,1,1,1])
-  assert.deepEqual(clues, [{ text, category: 'business' }]); assert.deepEqual(facts, [])
+  assert.deepEqual(clues.map(({ text, category }) => ({ text, category })), [{ text, category: 'business' }]); assert.deepEqual(facts, [])
   assert.doesNotMatch(await f.ask(await f.create('other'), 1), /自然周/)
   await f.review()
   assert.equal((await f.snap()).runtime.lastRun.unchanged, 23)
   assert.equal(f.requests.length, 1)
+  await assert.rejects(backfill(f), /没有可回补/)
+  await f.call('confirmClue', { id: clues[0].id })
+  assert.equal((await f.snap()).facts[0].verification.basis, 'confirmed')
 })
 
 test('归档必须显式授权，独立回补不重发会话，撤销后不再发送或显示归档线索', async t => {
@@ -230,7 +244,7 @@ test('升级空库：18 个未变会话重扫一次，零产出不重复扣费�
   writeFileSync(path, JSON.stringify(state))
   const decisions = readFileSync(join(f.dir, 'decisions.json'))
   f.model.reply = () => []
-  const job = await f.review()
+  const job = await backfill(f)
   assert.equal(job.error, '')
   const first = (await f.snap()).runtime
   assert.equal(first.processed, 18)
@@ -249,13 +263,16 @@ test('升级空库：18 个未变会话重扫一次，零产出不重复扣费�
   assert.equal(f.requests.length, 1)
 })
 
-test('升级空库：定时重扫达到额度，重启跨日仅续验，保留运行中会话供下次处理', async t => {
+test('升级空库：定时不重扫，手动回补达到额度，重启跨日仅续验，保留运行中会话', async t => {
   const f = await project(t, 2)
   f.append('busy', preference).running = true
   inherited(f)
   await f.host.tick(Date.parse('2032-12-15T18:00Z')); await f.wait()
+  assert.equal(f.requests.length, 0)
+  assert.equal((await f.snap()).runtime.backfillAvailable, true)
+  await backfill(f)
   const first = (await f.snap()).runtime
-  assert.equal(first.lastRun.automatic, true); assert.equal(first.lastRun.result, 'limited')
+  assert.equal(first.lastRun.automatic, false); assert.equal(first.lastRun.result, 'limited')
   assert.equal(first.lastRun.running, 1); assert.equal(first.lastRun.pending, 1)
   assert.deepEqual(f.requests.map(p => p.mode), ['extract'])
   assert.match((await f.review()).stage, /额度/)
@@ -278,10 +295,10 @@ test('升级空库：取消后只继续未完成会话，零请求批次也持�
   await f.call('saveReviewSettings', settings)
   f.append('a', '普通提问')
   const path = inherited(f)
-  await f.review()
+  await backfill(f)
   assert.equal((await f.snap()).runtime.lastRun.processed, 1)
   assert.equal(f.requests.length, 0)
-  assert.equal(JSON.parse(readFileSync(path)).sessionReviewV3, true)
+  assert.equal(JSON.parse(readFileSync(path)).collectorVersion, 2)
   f.append('b', preference)
   const started = Promise.withResolvers()
   f.model.reply = () => { started.resolve(); return new Promise(() => {}) }
@@ -428,7 +445,9 @@ test('同批线索和事实跨日续验：断点不提前发布，恢复后分�
   const { runtime, facts } = await f.snap()
   assert.deepEqual(f.requests.map(p => p.mode), ['extract','verify'])
   assert.equal(facts.length, 1); assert.equal(facts[0].text, rule.text)
-  assert.deepEqual(runtime.clues, [{ category: 'business', text }])
+  assert.deepEqual(runtime.clues.map(({ category, text }) => ({ category, text })), [{ category: 'business', text }])
+  await f.call('ignoreClue', { id: runtime.clues[0].id })
+  assert.deepEqual((await f.snap()).runtime.clues, [])
 })
 
 test('过期断点不再复用，重新提炼为空也不留下临时文件', async t => {
@@ -440,6 +459,55 @@ test('过期断点不再复用，重新提炼为空也不留下临时文件', as
   await f.review()
   assert.deepEqual(f.requests.map(p => p.mode), ['extract','extract'])
   assert.deepEqual((await f.snap()).facts, []); assert.deepEqual(readdirSync(f.checkpoint), [])
+})
+
+test('多仓长路径、auth/config、UTS 和 API 路由贯通采集、独立核验、入库和搜索', async t => {
+  const cwd = temporary('multi'), root = temporary('profile')
+  const init = await setup(t, cwd, root); await init.close()
+  const dir = 'llxfd-backend-api-travel'
+  openConfig(root).save({ repos: [{ dir, url: 'https://example.org/travel.git', prodBranch: 'main' }] })
+  const f = await setup(t, cwd, root)
+  await f.call('saveReviewSettings', settings)
+  observed(f)
+  const folder = `${dir}/app/Service/auth/config/${'TravelService/'.repeat(9)}`
+  const rel = folder + 'FootprintController.uts'
+  const route = '/api/footprints/travel/weekly/notification/limits'
+  const line = `const weeklyLimitRoute = '${route}';`
+  mkdirSync(join(cwd, folder), { recursive: true }); writeFileSync(join(cwd, rel), line)
+  const { records } = f.sessions.get('proofChat')
+  records[2].event.data.arguments = JSON.stringify({ file_path: rel })
+  const result = records[3].event.data
+  result.meta.path = join(cwd, rel); result.meta.lines[0].text = line; result.message.content = content(line)
+  const text = `足迹弹窗 weeklyLimitRoute 接口路径为 ${route}。`
+  records[4].event.data.message.content = content(text)
+  f.model.reply = p => p.mode === 'verify' ? reply(p) : [{ ...reply(p)[0], category: 'api', text }]
+  assert.equal((await f.review()).error, '')
+  const { runtime, facts } = await f.snap(), d = runtime.lastRun.diagnostics
+  assert.deepEqual([d.codeCalls,d.codeKept,d.chunksWithEvidence,d.extractionCalls,d.verificationCalls,d.factsSkippedAtApply], [1,1,1,1,1,0])
+  assert.equal(facts[0].verification.proofs[0].label, rel + ':1')
+  const agent = await f.create('apiSearch')
+  const output = await agent.tools.get('wb_knowledge_search').execute({ query: '足迹弹窗' }, { agent, signal })
+  assert.ok(output.includes(route)); assert.ok(output.includes('evidence'))
+})
+
+test('CSV 表结构七天后降级，保留依据且不会再次发送过期结构', async t => {
+  const f = await setup(t)
+  await f.call('setConnectors', { 'test.db': 'mydb' }); await f.call('saveReviewSettings', settings)
+  observed(f, 'schema', true)
+  f.sessions.get('schema').records[3].event.data.message.content = content('COLUMN_NAME,DATA_TYPE,COLUMN_COMMENT\nweeklyLimit,int,"private,metadata"')
+  f.model.reply = p => p.mode === 'verify' ? reply(p) : [{ ...reply(p)[0], category: 'data',
+    scope: '测试环境', text: '足迹弹窗 footprints 表存在 weeklyLimit 字段，类型为 int。' }]
+  await f.review()
+  const before = await f.snap()
+  assert.equal(before.runtime.lastRun.diagnostics.schemaKept, 1)
+  assert.equal(before.facts[0].freshness, 'current')
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 7 * 86400000)
+  await f.review()
+  assert.equal((await f.snap()).facts[0].freshness, 'stale')
+  assert.equal(JSON.parse(readFileSync(join(f.dir, 'facts.json'))).facts[0].freshness, 'stale')
+  assert.equal(f.requests.length, 2)
+  assert.doesNotMatch(JSON.stringify(f.requests), /private,metadata/)
 })
 
 test('历史表结构只在对应环境生效，改绑后不可发出原观察或用于回答', async t => {

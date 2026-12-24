@@ -58,7 +58,7 @@ function fixture(cwd) {
   return dir
 }
 
-test('V2 直升空库：转换和本地检查不调用模型，选定模型后才重扫旧进度一次', async () => {
+test('V2 直升空库：选定模型不自动重扫，授权后仅显式回补一次', async () => {
   const cwd = setup(), profile = temporary('direct-upgrade')
   fixture(cwd)
   const db = { schemaVersion: 2, facts: [], history: [], sources: [] }
@@ -79,11 +79,17 @@ test('V2 直升空库：转换和本地检查不调用模型，选定模型后�
     yield { type: 'finish', reason: { kind: 'stop' } }
   } }) }
   const reviews = projectReviews(ctx, { get: () => record }, new AbortController().signal, profile)
-  const run = async () => { reviews.start(record); assert.equal((await reviews.wait(cwd)).failed, false) }
+  const run = async options => { reviews.start(record, options); assert.equal((await reviews.wait(cwd)).failed, false) }
   await run()
   assert.deepEqual(reads, []); assert.equal(calls.length, 0)
   record.review = { provider: 'local', model: 'mock', limit: 30 }
-  await run(); assert.equal(runtimeInfo(record).lastRun.processed, 1)
+  await run(); assert.equal(runtimeInfo(record).lastRun.unchanged, 1)
+  assert.throws(() => reviews.start(record, { backfill: true }), /没有可回补/)
+  record.evidence = true
+  await run(); assert.equal(runtimeInfo(record).backfillAvailable, true)
+  assert.deepEqual(reads, []); assert.equal(calls.length, 0)
+  await run({ backfill: true }); assert.equal(runtimeInfo(record).lastRun.processed, 1)
+  assert.equal(runtimeInfo(record).backfillAvailable, false)
   await run(); assert.equal(runtimeInfo(record).lastRun.unchanged, 1)
   assert.equal(calls.length, 1); assert.deepEqual([...new Set(reads)], ['other'])
 })

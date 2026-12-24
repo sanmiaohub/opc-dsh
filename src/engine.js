@@ -1,11 +1,13 @@
+import { isSensitive, redactLine } from './redact.js'
+
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0
 
 // Minimize before sending. Drop sensitive lines rather than trying to guess value boundaries.
-export const sensitive = /密码|口令|密钥|令牌|身份证|手机号|密码串|authorization|bearer\s|(?:pass(?:word|wd)?|secret|token|api[-_ ]?key|access[-_ ]?key|cookie|private[-_ ]?key|credential)["'\s]*[:=]|password|secret|api[-_ ]?key|private[-_ ]?key|token\b|\bsk-[\w-]+|[\w+/=-]{32,}|\d{7,}|[\w.+-]+@[\w.-]+|(?:https?|mysql|redis|postgres(?:ql)?):\/\/|\/Users\/|\/home\/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:select|insert|update|delete)\b.+\b(?:from|into|set)\b/iu
+export const sensitive = { test: isSensitive }
 export function clean(value, size = 400) {
   if (typeof value !== 'string') return ''
   if (value.includes('-----BEGIN') || value.includes('-----END')) return ''
-  return value.split(/\r?\n/u).filter(s => s.length < 3000 && !sensitive.test(s))
+  return value.split(/\r?\n/u).filter(s => s.length < 3000 && redactLine(s))
     .join(' ').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/gu, ' ').trim().slice(0, size)
 }
 

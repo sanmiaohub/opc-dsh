@@ -172,7 +172,7 @@ test('经独立核实的同主题争议双方均停用；本批第三条及重�
   }
 })
 
-test('代码无关行变化不影响知识，相关行变更立即停用，清理后不保存候选或证据正文', () => {
+test('代码无关行变化不影响知识，相关行变更降级并持久化，撤权后不可再用', () => {
   const cwd = project()
   apply(cwd, 1)
   const [fact] = listFacts(cwd)
@@ -181,19 +181,75 @@ test('代码无关行变化不影响知识，相关行变更立即停用，清�
   assert.equal(usableFact(cwd, fact, { evidence: false }), false)
   assert.equal(expireFacts(cwd, v => currentEvidence(cwd, v, policy)), 0)
   writeFileSync(join(cwd, 'quota.js'), code.replace('1', '2'))
-  assert.equal(usableFact(cwd, fact, policy), false)
-  assert.deepEqual(match(cwd, '足迹弹窗'), [])
+  assert.equal(match(cwd, '足迹弹窗')[0].freshness, 'stale')
   assert.equal(expireFacts(cwd, (v, f, sources) => {
     assert.equal(f.id, fact.id)
     assert.deepEqual(sources.map(s => s.id), ['chat-1'])
-    return currentEvidence(cwd, v, policy)
+    assert.equal(currentEvidence(cwd, v, policy), false)
+    return 'stale'
   }), 1)
+  assert.equal(listFacts(cwd)[0].freshness, 'stale')
+  assert.equal(expireFacts(cwd, () => 'stale'), 0)
+  assert.equal(usableFact(cwd, listFacts(cwd)[0], { evidence: false }), false)
+  assert.equal(expireFacts(cwd, () => 'unavailable'), 1)
   assert.equal(expireFacts(cwd, () => assert.fail()), 0)
   assert.deepEqual(listFacts(cwd), [])
   assert.doesNotMatch(raw(cwd), /chat-1|候选|weeklyLimit/)
 })
 
-test('中文、路径、精确名称、别名均可召回；截断前过滤失效命中；空查询和无关问题不召回', () => {
+test('V3 校验通过后只在下次写入升级；过期证据需重新核验，回补只跳过已证实会话', () => {
+  const cwd = project()
+  apply(cwd, 1)
+  const db = JSON.parse(raw(cwd))
+  delete db.checksum
+  db.schemaVersion = 3
+  delete db.facts[0].freshness
+  const previous = JSON.stringify({ ...db, checksum: hash(db) })
+  writeFileSync(file(cwd), previous)
+  assert.equal(listFacts(cwd)[0].freshness, 'current')
+  assert.deepEqual(store.provenSessions(cwd), new Set(['chat-1']))
+  assert.equal(raw(cwd), previous)
+  writeFileSync(join(cwd, 'quota.js'), code + ' ')
+  assert.equal(store.provenSessions(cwd, policy).size, 0)
+  assert.equal(expireFacts(cwd, (_, f) => store.factFreshness(cwd, f, policy)), 1)
+  assert.equal(JSON.parse(raw(cwd)).schemaVersion, 4)
+  assert.equal(store.provenSessions(cwd).size, 0)
+  writeFileSync(join(cwd, 'quota.js'), code)
+  assert.equal(match(cwd, '弹窗')[0].freshness, 'stale')
+  assert.equal(apply(cwd, 1).merged, 1)
+  assert.equal(match(cwd, '弹窗')[0].freshness, 'current')
+  assert.deepEqual(store.provenSessions(cwd), new Set(['chat-1']))
+})
+
+test('260 字符仓库路径与 16 行代码可以校验，撤销仓库授权后不再召回', () => {
+  const cwd = project(), repo = 'orders', dir = `${repo}/${'module/'.repeat(34)}`
+  const path = dir + 'a'.repeat(260 - dir.length - 3) + '.js'
+  mkdirSync(join(cwd, dir), { recursive: true })
+  const lines = Array.from({ length: 16 }, (_, i) => `const weeklyLimit${i || ''} = 1;`)
+  writeFileSync(join(cwd, path), lines.join('\n'))
+  const observed = rows(1, lines.join(' ')), local = { evidence: true, repos: [{ dir: repo }] }
+  Object.assign(observed[0].proof, { path, label: `${path}:1`, end: 16, hash: hash([path, 1, lines]) })
+  const item = check(cwd, 1, {}, null, observed)
+  assert.equal(applyFacts(cwd, [item], source(1), local).added, 1)
+  assert.equal(searchFacts(cwd, '弹窗', 1, local)[0].verification.proofs[0].path, path)
+  assert.deepEqual(match(cwd, '弹窗'), [])
+})
+
+test('表结构满七天仅降级；连接器失效或撤权时不允许以过期提示代替拦截', t => {
+  const cwd = project(), at = Date.now(), connectors = { 'test.db': 'mysql_testing' }
+  const connectorHash = createHash('sha256').update(connectors['test.db']).digest('hex')
+  const observed = rows(1, 'orders 已观察到的部分字段及类型：order_id:bigint')
+  observed[0].proof = { kind: 'schema', scope: 'test', slot: 'test.db', label: 'orders', at, connectorHash }
+  const local = { ...policy, connectors }
+  const item = check(cwd, 1, { category: 'data', title: '订单表', scope: '测试环境', text: 'orders 的 order_id 类型为 bigint。' }, null, observed)
+  assert.equal(applyFacts(cwd, [item], source(1), local).added, 1)
+  t.mock.method(Date, 'now', () => at + 7 * 86400000)
+  assert.equal(searchFacts(cwd, 'orders', 1, local)[0].freshness, 'stale')
+  assert.deepEqual(searchFacts(cwd, 'orders', 1, policy), [])
+  assert.deepEqual(searchFacts(cwd, 'orders', 1, { ...local, revoked: { [connectorHash]: at } }), [])
+})
+
+test('中文、路径、精确名称、别名均可召回；当前证据优先于过期命中；空查询和无关问题不召回', () => {
   const cwd = project()
   apply(cwd, 1)
   const extra = rows(2, 'const new_count = 1;')

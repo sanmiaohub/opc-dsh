@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { temporary } from './temp.js'
-import { proofCurrent } from '../src/observations.js'
+import { codeStatus, currentCode, proofCurrent } from '../src/observations.js'
 import { collectSources } from '../src/sources.js'
 
 const connectors = { 'prod.db': 'mysql_live', 'test.db': 'mysql_test', 'prod.redis': 'cache', 'test.log': 'logs' }
@@ -16,9 +16,10 @@ const marker = 'DO_NOT_FORWARD'
 // Use synthetic, individually paged events only. Never open a live session.
 function fixture() {
   const cwd = temporary('observations'), records = [], reads = []
+  const start = Date.now() - 60000
   let turn = 0, step = 0
   function add(type, data, envelope) {
-    const seq = records.length, event = { type, seq, time: 1000 + seq, data: { turn, step, ...data }, ...envelope }
+    const seq = records.length, event = { type, seq, time: start + seq, data: { turn, step, ...data }, ...envelope }
     records.push({ type: 'event', event })
     return event
   }
@@ -85,14 +86,14 @@ test('read 实证显式启用；按当前行重验，隐藏代码字面量及原
   assert.equal(proofCurrent(f.cwd, { ...refreshed.proof, end: 5000 }), false)
 })
 
-test('拒绝配置、密钥、链接、越界、体积过大、敏感行及伪造路径，刷新仍适用', async () => {
+test('拒绝密钥、链接、越界、体积过大、敏感行及伪造路径，刷新仍适用', async () => {
   const f = fixture(), valid = 'return 1;', outside = temporary('outside')
   writeFileSync(join(outside, 'a.js'), valid)
   symlinkSync(outside, join(f.cwd, 'linked'))
   symlinkSync(join(outside, 'a.js'), join(f.cwd, 'file.js'))
   linkSync(join(outside, 'a.js'), join(f.cwd, 'hard.js'))
   for (const path of ['linked/a.js', 'file.js', 'hard.js', relativeEscape(outside)]) f.read(path, valid)
-  for (const path of ['.env.js', 'settings.py', 'config.js', 'privateKey.js', 'notes.md']) {
+  for (const path of ['.env.js', 'credentials.py', 'secret.js', 'privateKey.js', 'notes.md']) {
     writeFileSync(join(f.cwd, path), valid); f.read(path, valid)
   }
   for (const [i, source] of ['return 1;\n' + ' '.repeat(524288), 'const password = 12;', 'return 17300000000;',
@@ -210,4 +211,90 @@ test('按 DSH 的规范化全名匹配带点连接器，拒绝近似名和截断
   assert.equal(observations(result).length, 1)
   assert.equal(observations(result)[0].proof.at, output.time)
   assert.equal(observations(result)[0].text, 'invoices 当时全表记录数：31')
+})
+
+test('长路径按仓库校验，重验保留 16 行语义、枚举与 ORM，限制路径和引用范围', async () => {
+  const f = fixture(), repos = [{ dir: 'app' }], diagnostics = {}
+  const folder = 'app/auth/config/' + 'businessModule/'.repeat(10)
+  mkdirSync(join(f.cwd, folder), { recursive: true })
+  const path = folder + 'settings.uts', file = join(f.cwd, path)
+  const source = [`import data from './module'`, `const state = 'READY'`, 'data.where(state).select(values).update(values)',
+    ...Array.from({ length: 13 }, (_, i) => `if (quota > ${i}) return false;`)].join('\n')
+  writeFileSync(file, source)
+  f.read(path, source); f.finish()
+  const [row] = observations(await f.collect({ repos, diagnostics }))
+  assert.equal(row.proof.end, 16)
+  assert.match(row.text, /import data from … const state = READY data.where/u)
+  assert.equal(currentCode(f.cwd, row.proof, repos), row.text)
+  assert.equal(codeStatus(f.cwd, row.proof, repos), 'current')
+  assert.equal(codeStatus(f.cwd, row.proof, [{ dir: 'other' }]), 'unavailable')
+  assert.equal(proofCurrent(f.cwd, { ...row.proof, end: 17 }, {}, repos), false)
+  assert.deepEqual(diagnostics, { codeCalls: 1, codeKept: 1, chunksWithEvidence: 1 })
+  writeFileSync(file, source.replace('READY', 'DONE'))
+  assert.equal(codeStatus(f.cwd, row.proof, repos), 'stale')
+})
+
+test('grep 仅信结构坐标并本地投影，拒绝输出伪造、跨目录和无效行；SQL 只认 DDL', async () => {
+  const f = fixture(), diagnostics = {}
+  const grep = (path, lineNumber, base) => f.pair('grep', { pattern: marker, path: base }, marker,
+    { shape: 'matches', files: [{ path, matches: [{ lineNumber, line: marker }] }] })
+  writeFileSync(join(f.cwd, 'config.groovy'), `log.info(user)\nreturn quota > 5`)
+  grep(join(f.cwd, 'config.groovy'), 2); grep('config.groovy', 1); grep('config.groovy', 8); grep('config.groovy', 2, 'elsewhere')
+  grep('notes.md', 1)
+  f.pair('grep', { pattern: marker }, 'config.groovy\nLine 2: ' + marker)
+  const sql = `CREATE TABLE \`orders\` (qty INT DEFAULT 1 COMMENT '${marker}');\nINSERT INTO orders VALUES (99);`
+  writeFileSync(join(f.cwd, 'migration.sql'), sql); f.read('migration.sql', sql)
+  f.finish()
+  const rows = observations(await f.collect({ diagnostics }))
+  assert.deepEqual(rows.map(r => r.text), ['return quota > 5', 'CREATE TABLE orders qty:INT'])
+  assert.ok(rows.every(r => currentCode(f.cwd, r.proof) === r.text))
+  assert.deepEqual(diagnostics, { codeCalls: 7, codeKept: 2, codeBlockedSuffix: 1, codeBlockedPath: 2, codeBlockedRule: 1, codeBlockedProjection: 1, chunksWithEvidence: 1 })
+})
+
+test('CSV 引号、转义、多行注释与 markdown 表格仅保留合法字段类型；损坏记录不猜测', async () => {
+  const f = fixture(), diagnostics = {}
+  const schema = text => f.pair('mcp__mysql_live__get_schema_info', { table_name: 'orders' }, text)
+  schema(`"TABLE_NAME","COLUMN_NAME","DATA_TYPE","COLUMN_COMMENT"\r\norders,qty,int,"${marker},""example""\r\norders,forged,int,value"\r\norders,password,text,x`)
+  schema(`| column_name | data_type | column_default |\n|---|---|---|\n| price | decimal | ${marker} |`)
+  schema(`column_name,data_type,is_nullable,column_default,column_comment\namount,int,NO,7,${marker},a"x",b\nshort,int\nforged,int,x,7,x`)
+  schema('column_name,data_type,comment\na,int,"incomplete\nb,text,test')
+  schema('column_name,data_type\na,unknown')
+  schema('Error: unavailable')
+  schema('No results found')
+  const expired = schema('column_name,data_type\narchived,int')
+  expired.call.time = 1; expired.output.time = 2
+  schema('column_name,data_type\nb,int,extra')
+  schema('table_name,column_name,data_type\nother,field,int')
+  f.finish()
+  const result = await f.collect({ diagnostics })
+  assert.deepEqual(observations(result).map(r => r.text), ['orders 已观察到的部分字段及类型：qty:int', 'orders 已观察到的部分字段及类型：price:decimal', 'orders 已观察到的部分字段及类型：amount:int'])
+  assert.doesNotMatch(JSON.stringify(result), /DO_NOT_FORWARD|forged|password/u)
+  assert.deepEqual(diagnostics, { schemaCalls: 10, schemaKept: 3, schemaParseFailed: 4, schemaUnavailable: 2, schemaExpired: 1, chunksWithEvidence: 1 })
+})
+
+test('同会话最近三轮共享去重后的代码证据，增量续跑可回看，超过窗口不再附加', async () => {
+  const f = fixture(), line = 'return quota > 5;'
+  writeFileSync(join(f.cwd, 'quota.js'), line)
+  f.read('quota.js', line); f.read('quota.js', line)
+  const first = f.finish(), cursor = (await f.collect()).sources.at(-1).cursor
+  f.begin(); const second = f.finish()
+  f.begin(); const third = f.finish()
+  f.begin(); f.finish()
+  const diagnostics = {}, all = observations(await f.collect({ diagnostics }))
+  assert.deepEqual(diagnostics, { codeCalls: 2, codeKept: 1, codeLimited: 1, chunksWithEvidence: 3 })
+  assert.deepEqual(all.map(r => r.answerSeq), [first.seq, second.seq, third.seq])
+  assert.equal(new Set(all.map(r => r.ref)).size, 1)
+  assert.deepEqual(observations(await f.collect({}, { s: cursor })), all.slice(1))
+})
+
+test('归档仅将脱敏后完整原行标为可引用，切片和续跑片段不能冒充整行', async () => {
+  const f = fixture(), dir = join(f.cwd, '.workbench/analyses/demo')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'evidence.md'), `完整依据\n密码：${marker}\n${'甲'.repeat(7500)}\n后续完整依据`)
+  const blocks = (await f.collect()).sources.filter(s => s.kind === 'archive')
+  const rows = blocks.flatMap(s => s.rows)
+  assert.deepEqual(rows.filter(r => r.complete).map(r => r.text), ['完整依据', '后续完整依据'])
+  assert.ok(!JSON.stringify(rows).includes(marker))
+  const next = (await f.collect({}, { [blocks[0].id]: blocks[0].cursor })).sources.filter(s => s.kind === 'archive')
+  assert.deepEqual(next, blocks.slice(1))
 })

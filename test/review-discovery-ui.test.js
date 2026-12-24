@@ -26,8 +26,50 @@ test('区分会话和归档、跳过和未分析分片；仅线索不误报零�
   const done = { ...last, result: 'completed', calls: 2, cluesAdded: 4 }
   assert.match(client.reviewStatusText({}, done, zh), /新增 4 条待核验线索.*调用模型 2 次/)
   assert.equal(client.runSummary(done, en), 'Completed')
-  assert.match(source, /clues = \[\] .*snap\.v2\.runtime/)
-  assert.match(source, /待核验线索（.*不会自动召回.*clues\.map.*pill\(labels\(t, category\)\), h\('p', null, text\)/s)
+  assert.match(source, /clues = \[\].*snap\.v2\.runtime/)
+  assert.match(source, /待核验线索（.*不会自动召回.*pending\.map.*pill\(labels\(t, category\)\), h\('p', null, text\)/s)
+})
+
+test('诊断显示十四项计数，不展示原始观测，零值和缺失值分开', () => {
+  const keys = ['codeCalls', 'codeKept', 'codeBlockedPath', 'codeBlockedRule', 'codeBlockedProjection',
+    'schemaCalls', 'schemaKept', 'schemaParseFailed', 'chunksWithEvidence', 'factsSkippedAtApply',
+    'extractionCalls', 'verificationCalls', 'inputTokens', 'outputTokens']
+  const counters = Object.fromEntries(keys.map((name, i) => [name, i]))
+  for (const t of [zh, en]) {
+    const lines = client.diagnosticLines({ ...counters, samples: 'private' }, t).join(' ')
+    assert.deepEqual(lines.match(/\d+/g).map(Number), Object.values(counters))
+    assert.doesNotMatch(lines, /private/)
+    assert.match(client.diagnosticLines({}, t)[0], /—/)
+    assert.equal(client.diagnosticLines(undefined, t).length, 0)
+  }
+})
+
+test('回补要求显式确认并绑定已保存的模型和归档权限，线索按频次排列且决策仅提交 id', () => {
+  assert.equal(client.reviewArgs(snap, 'backfill').confirm, false)
+  assert.deepEqual({ ...client.reviewArgs(snap, 'backfill', { confirm: true }) },
+    { expectedSettings: settings, expectedArchives: false, confirm: true })
+  const list = [{ id: 'a', seenCount: 1 }, { id: 'b', seenCount: 4, status: 'pending' }, { id: 'c', seenCount: 9, status: 'ignored' }]
+  assert.deepEqual(client.pendingClues(list), [list[1], list[0]])
+  assert.equal(list[0].id, 'a')
+  const reviews = source.slice(source.indexOf('function WorkspaceReviews'), source.indexOf('function Maintenance'))
+  assert.match(reviews, /window\.confirm.*run\(backfill, 'backfill'/s)
+  assert.match(reviews, /'confirmClue' : 'ignoreClue', \{ id: clue.id \}/)
+  assert.match(reviews, /sources\.map.*s\.label/s)
+})
+
+test('归档与用户确认显示来源边界，失效证据标为待核对，未授权条目不出现在知识库', () => {
+  const entry = (basis, proofs, freshness = 'current') => ({ status: 'active', category: 'business', freshness, verification: { basis, proofs } })
+  const archive = entry('archive', [{ kind: 'archive', at: 1, label: 'design.md' }])
+  const confirmed = entry('confirmed', [])
+  const stale = entry('evidence', [{ kind: 'code' }], 'stale')
+  const schema = entry('evidence', [{ kind: 'schema', at: 1 }])
+  const items = [archive, confirmed, stale, schema]
+  const view = client.libraryView([...items, { ...confirmed, category: 'api' }, { ...archive, category: 'data' },
+    { ...stale, freshness: 'unavailable' }], {})
+  assert.deepEqual(view.items, items)
+  assert.equal(view.recheck, Infinity)
+  for (const f of [archive, confirmed]) assert.match(client.verificationInfo(f, zh).badge, /未绑定实时代码/)
+  for (const f of [stale, schema]) assert.match(client.verificationInfo(f, zh).badge, /待核对/)
 })
 
 test('归档单独授权，旧任务及无模型不得启用；确认范围与并发快照不混淆', () => {
